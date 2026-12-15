@@ -3,6 +3,7 @@ target/
 *.iml
 *.log
 .DS_Store
+outputs/flamegraphs/*.collapsed
 .env
 .env.*
 !.env.example

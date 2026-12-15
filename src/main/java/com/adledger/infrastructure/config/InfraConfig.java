@@ -8,6 +8,7 @@ import com.alibaba.csp.sentinel.slots.block.flow.FlowRule;
 import com.alibaba.csp.sentinel.slots.block.flow.FlowRuleManager;
 import jakarta.annotation.PostConstruct;
 import org.apache.kafka.clients.admin.NewTopic;
+import org.apache.kafka.common.TopicPartition;
 import org.redisson.Redisson;
 import org.redisson.api.RedissonClient;
 import org.redisson.config.Config;
@@ -21,6 +22,12 @@ import org.springframework.data.redis.listener.RedisMessageListenerContainer;
 import org.springframework.kafka.config.ConcurrentKafkaListenerContainerFactory;
 import org.springframework.kafka.config.TopicBuilder;
 import org.springframework.kafka.core.ConsumerFactory;
+import org.springframework.kafka.core.KafkaTemplate;
+import org.springframework.kafka.listener.CommonErrorHandler;
+import org.springframework.kafka.listener.ContainerProperties;
+import org.springframework.kafka.listener.DeadLetterPublishingRecoverer;
+import org.springframework.kafka.listener.DefaultErrorHandler;
+import org.springframework.util.backoff.FixedBackOff;
 
 import java.util.List;
 import java.util.concurrent.ArrayBlockingQueue;
@@ -112,25 +119,50 @@ public class InfraConfig {
                 .build();
     }
 
+    @Bean
+    public NewTopic billingDltTopic() {
+        return TopicBuilder.name(props.getKafka().getBillingDltTopic())
+                .partitions(4)
+                .replicas(1)
+                .build();
+    }
+
+    @Bean
+    public CommonErrorHandler kafkaDeadLetterErrorHandler(KafkaTemplate<String, String> kafkaTemplate) {
+        DeadLetterPublishingRecoverer recoverer = new DeadLetterPublishingRecoverer(
+                kafkaTemplate,
+                (record, ex) -> new TopicPartition(props.getKafka().getBillingDltTopic(),
+                        Math.abs(record.partition()) % 4)
+        );
+        // Retry twice (150ms interval) then isolate poison-pill record into ad-billing-events.DLT
+        return new DefaultErrorHandler(recoverer, new FixedBackOff(150L, 2L));
+    }
+
     @Bean(name = "batchKafkaListenerContainerFactory")
     public ConcurrentKafkaListenerContainerFactory<String, String> batchKafkaListenerContainerFactory(
-            ConsumerFactory<String, String> consumerFactory) {
+            ConsumerFactory<String, String> consumerFactory,
+            CommonErrorHandler kafkaDeadLetterErrorHandler) {
         ConcurrentKafkaListenerContainerFactory<String, String> factory =
                 new ConcurrentKafkaListenerContainerFactory<>();
         factory.setConsumerFactory(consumerFactory);
         factory.setBatchListener(true);
         factory.setConcurrency(4);
+        factory.getContainerProperties().setAckMode(ContainerProperties.AckMode.MANUAL_IMMEDIATE);
+        factory.setCommonErrorHandler(kafkaDeadLetterErrorHandler);
         return factory;
     }
 
     @Bean(name = "singleKafkaListenerContainerFactory")
     public ConcurrentKafkaListenerContainerFactory<String, String> singleKafkaListenerContainerFactory(
-            ConsumerFactory<String, String> consumerFactory) {
+            ConsumerFactory<String, String> consumerFactory,
+            CommonErrorHandler kafkaDeadLetterErrorHandler) {
         ConcurrentKafkaListenerContainerFactory<String, String> factory =
                 new ConcurrentKafkaListenerContainerFactory<>();
         factory.setConsumerFactory(consumerFactory);
         factory.setBatchListener(false);
         factory.setConcurrency(4);
+        factory.getContainerProperties().setAckMode(ContainerProperties.AckMode.MANUAL_IMMEDIATE);
+        factory.setCommonErrorHandler(kafkaDeadLetterErrorHandler);
         return factory;
     }
 
@@ -148,6 +180,51 @@ public class InfraConfig {
         DefaultRedisScript<Long> script = new DefaultRedisScript<>();
         script.setLocation(new ClassPathResource("lua/release_lease.lua"));
         script.setResultType(Long.class);
+        return script;
+    }
+
+    @Bean
+    @SuppressWarnings("rawtypes")
+    public DefaultRedisScript<List> leaseHeartbeatScript() {
+        DefaultRedisScript<List> script = new DefaultRedisScript<>();
+        script.setLocation(new ClassPathResource("lua/lease_heartbeat.lua"));
+        script.setResultType(List.class);
+        return script;
+    }
+
+    @Bean
+    @SuppressWarnings("rawtypes")
+    public DefaultRedisScript<List> reapExpiredLeaseScript() {
+        DefaultRedisScript<List> script = new DefaultRedisScript<>();
+        script.setLocation(new ClassPathResource("lua/reap_expired_lease.lua"));
+        script.setResultType(List.class);
+        return script;
+    }
+
+    @Bean
+    @SuppressWarnings("rawtypes")
+    public DefaultRedisScript<List> rtbReserveScript() {
+        DefaultRedisScript<List> script = new DefaultRedisScript<>();
+        script.setLocation(new ClassPathResource("lua/rtb_reserve.lua"));
+        script.setResultType(List.class);
+        return script;
+    }
+
+    @Bean
+    @SuppressWarnings("rawtypes")
+    public DefaultRedisScript<List> rtbCommitScript() {
+        DefaultRedisScript<List> script = new DefaultRedisScript<>();
+        script.setLocation(new ClassPathResource("lua/rtb_commit.lua"));
+        script.setResultType(List.class);
+        return script;
+    }
+
+    @Bean
+    @SuppressWarnings("rawtypes")
+    public DefaultRedisScript<List> rtbCancelScript() {
+        DefaultRedisScript<List> script = new DefaultRedisScript<>();
+        script.setLocation(new ClassPathResource("lua/rtb_cancel.lua"));
+        script.setResultType(List.class);
         return script;
     }
 

@@ -4,8 +4,6 @@ import com.alibaba.csp.sentinel.Entry;
 import com.alibaba.csp.sentinel.SphU;
 import com.alibaba.csp.sentinel.Tracer;
 import com.alibaba.csp.sentinel.slots.block.BlockException;
-import com.fasterxml.jackson.core.JsonProcessingException;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
 import com.adledger.application.account.AccountLedgerService;
@@ -13,22 +11,32 @@ import com.adledger.application.campaign.CampaignBudgetService;
 import com.adledger.application.metrics.AdLedgerMetrics;
 import com.adledger.domain.BillingMode;
 import com.adledger.domain.CampaignStatus;
+import com.adledger.domain.entity.OutboxEvent;
 import com.adledger.infrastructure.config.AdLedgerProperties;
 import com.adledger.infrastructure.config.InfraConfig;
+import com.adledger.infrastructure.mapper.OutboxAndReconMapper;
 import com.adledger.infrastructure.redis.CampaignStatusCache;
 import com.adledger.infrastructure.redis.RedisKeyHelper;
+import com.adledger.infrastructure.web.TraceIdFilter;
 import jakarta.annotation.PreDestroy;
+import org.apache.kafka.clients.producer.ProducerRecord;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.slf4j.MDC;
+import org.springframework.dao.DuplicateKeyException;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.script.DefaultRedisScript;
 import org.springframework.kafka.core.KafkaTemplate;
+import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.LocalDate;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReentrantLock;
@@ -51,6 +59,8 @@ public class RealtimeBillingEngine {
         final long campaignId;
         final LocalDate bizDate;
         final AtomicLong remainingMicros = new AtomicLong(0L);
+        final AtomicLong unreportedConsumedMicros = new AtomicLong(0L);
+        volatile long currentEpoch = 0L;
         final ReentrantLock refillLock = new ReentrantLock();
 
         LeaseBucket(long advertiserId, long campaignId, LocalDate bizDate) {
@@ -58,19 +68,29 @@ public class RealtimeBillingEngine {
             this.campaignId = campaignId;
             this.bizDate = bizDate;
         }
+
+        String zsetMember(String nodeId) {
+            return advertiserId + ":" + campaignId + ":" + nodeId;
+        }
     }
+
+    private final String nodeId = "node-" + UUID.randomUUID().toString().substring(0, 8);
 
     private final AdLedgerProperties props;
     private final CampaignStatusCache statusCache;
     private final CampaignBudgetService campaignBudgetService;
     private final AccountLedgerService accountLedgerService;
+    private final OutboxAndReconMapper outboxMapper;
     private final StringRedisTemplate redisTemplate;
     @SuppressWarnings("rawtypes")
     private final DefaultRedisScript<List> acquireLeaseOrDeductScript;
     private final DefaultRedisScript<Long> releaseLeaseScript;
+    @SuppressWarnings("rawtypes")
+    private final DefaultRedisScript<List> leaseHeartbeatScript;
+    @SuppressWarnings("rawtypes")
+    private final DefaultRedisScript<List> reapExpiredLeaseScript;
     private final KafkaTemplate<String, String> kafkaTemplate;
     private final AdLedgerMetrics metrics;
-    private final ObjectMapper objectMapper;
 
     private final ConcurrentHashMap<String, LeaseBucket> leaseBuckets = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<Long, AtomicLong> emergencyFallbackUsed = new ConcurrentHashMap<>();
@@ -79,33 +99,45 @@ public class RealtimeBillingEngine {
             .expireAfterWrite(Duration.ofMinutes(15))
             .build();
 
-    // Fault injection toggle for testing Sentinel circuit-breaker fallback when Redis goes down
     private volatile boolean simulateRedisOutage = false;
+    private volatile boolean simulateKafkaOutage = false;
 
     public RealtimeBillingEngine(AdLedgerProperties props,
                                  CampaignStatusCache statusCache,
                                  CampaignBudgetService campaignBudgetService,
                                  AccountLedgerService accountLedgerService,
+                                 OutboxAndReconMapper outboxMapper,
                                  StringRedisTemplate redisTemplate,
                                  @SuppressWarnings("rawtypes") DefaultRedisScript<List> acquireLeaseOrDeductScript,
                                  DefaultRedisScript<Long> releaseLeaseScript,
+                                 @SuppressWarnings("rawtypes") DefaultRedisScript<List> leaseHeartbeatScript,
+                                 @SuppressWarnings("rawtypes") DefaultRedisScript<List> reapExpiredLeaseScript,
                                  KafkaTemplate<String, String> kafkaTemplate,
-                                 AdLedgerMetrics metrics,
-                                 ObjectMapper objectMapper) {
+                                 AdLedgerMetrics metrics) {
         this.props = props;
         this.statusCache = statusCache;
         this.campaignBudgetService = campaignBudgetService;
         this.accountLedgerService = accountLedgerService;
+        this.outboxMapper = outboxMapper;
         this.redisTemplate = redisTemplate;
         this.acquireLeaseOrDeductScript = acquireLeaseOrDeductScript;
         this.releaseLeaseScript = releaseLeaseScript;
+        this.leaseHeartbeatScript = leaseHeartbeatScript;
+        this.reapExpiredLeaseScript = reapExpiredLeaseScript;
         this.kafkaTemplate = kafkaTemplate;
         this.metrics = metrics;
-        this.objectMapper = objectMapper;
+    }
+
+    public String getNodeId() {
+        return nodeId;
     }
 
     public void setSimulateRedisOutage(boolean simulateRedisOutage) {
         this.simulateRedisOutage = simulateRedisOutage;
+    }
+
+    public void setSimulateKafkaOutage(boolean simulateKafkaOutage) {
+        this.simulateKafkaOutage = simulateKafkaOutage;
     }
 
     public BillingDecision processBillingEvent(String eventId, long campaignId, String eventType,
@@ -139,7 +171,7 @@ public class RealtimeBillingEngine {
     private BillingDecision handleV1SyncMysql(String eventId, CampaignStatusCache.CampaignSnapshot camp,
                                               String eventType, long costMicros, LocalDate bizDate) {
         BillingMessagePayload cmd = new BillingMessagePayload(
-                eventId, camp.advertiserId(), camp.campaignId(), bizDate, eventType, costMicros, false);
+                eventId, camp.advertiserId(), camp.campaignId(), bizDate, eventType, costMicros, false, nodeId, 0L, MDC.get(TraceIdFilter.MDC_TRACE_KEY));
         AccountLedgerService.SettlementOutcome out = accountLedgerService.settleSyncV1(cmd);
         if (!out.accepted()) {
             statusCache.publishInvalidate(camp.campaignId());
@@ -152,7 +184,8 @@ public class RealtimeBillingEngine {
 
     private BillingDecision handleV2CentralizedLua(String eventId, CampaignStatusCache.CampaignSnapshot camp,
                                                    String eventType, long costMicros, LocalDate bizDate) {
-        LuaDeductResult res = executeRedisQuotaLuaWithCircuitBreaker(eventId, camp, costMicros, 0L, bizDate);
+        LuaDeductResult res = executeRedisQuotaLuaWithCircuitBreaker(
+                eventId, camp, costMicros, 0L, 0L, bizDate, nodeId, props.getBilling().getLeaseTtlMs());
         if (res.fallbackTriggered()) {
             return handleEmergencyFallback(eventId, camp, eventType, costMicros, bizDate, BillingMode.V2_REDIS_LUA_SINGLE);
         }
@@ -167,8 +200,8 @@ public class RealtimeBillingEngine {
         }
         metrics.recordCentralLuaHit();
         handleExhaustionTag(camp.campaignId(), res.tag());
-        publishToKafka(props.getKafka().getBillingSingleTopic(),
-                new BillingMessagePayload(eventId, camp.advertiserId(), camp.campaignId(), bizDate, eventType, costMicros, true));
+        publishBillingPayloadReliably(props.getKafka().getBillingSingleTopic(),
+                new BillingMessagePayload(eventId, camp.advertiserId(), camp.campaignId(), bizDate, eventType, costMicros, true, nodeId, 0L, MDC.get(TraceIdFilter.MDC_TRACE_KEY)));
         metrics.recordBillingRequest(BillingMode.V2_REDIS_LUA_SINGLE.name(), "ACCEPTED");
         return new BillingDecision(true, "ACCEPTED", "V2_REDIS_LUA", costMicros);
     }
@@ -188,25 +221,24 @@ public class RealtimeBillingEngine {
         LeaseBucket bucket = leaseBuckets.computeIfAbsent(bucketKey,
                 k -> new LeaseBucket(camp.advertiserId(), camp.campaignId(), bizDate));
 
-        if (allowLeasing) {
-            if (tryConsumeFromLocalLease(bucket, costMicros)) {
-                metrics.recordLeaseLocalHit();
-                publishToKafka(props.getKafka().getBillingTopic(),
-                        new BillingMessagePayload(eventId, camp.advertiserId(), camp.campaignId(), bizDate, eventType, costMicros, true));
-                metrics.recordBillingRequest(BillingMode.V3_LEASE_MICROBATCH.name(), "ACCEPTED_LOCAL_LEASE");
-                return new BillingDecision(true, "ACCEPTED", "V3_LOCAL_LEASE_CAS", costMicros);
-            }
+        if (allowLeasing && tryConsumeFromLocalLease(bucket, costMicros)) {
+            long epochSnap = bucket.currentEpoch;
+            metrics.recordLeaseLocalHit();
+            publishBillingPayloadReliably(props.getKafka().getBillingTopic(),
+                    new BillingMessagePayload(eventId, camp.advertiserId(), camp.campaignId(), bizDate, eventType, costMicros, true, nodeId, epochSnap, MDC.get(TraceIdFilter.MDC_TRACE_KEY)));
+            metrics.recordBillingRequest(BillingMode.V3_LEASE_MICROBATCH.name(), "ACCEPTED_LOCAL_LEASE");
+            return new BillingDecision(true, "ACCEPTED", "V3_LOCAL_LEASE_CAS", costMicros);
         }
 
         long desiredSlice = allowLeasing ? configuredSlice : 0L;
         if (allowLeasing) {
             bucket.refillLock.lock();
             try {
-                // Double-check after acquiring refill lock: another thread may have just refilled the slice!
                 if (tryConsumeFromLocalLease(bucket, costMicros)) {
+                    long epochSnap = bucket.currentEpoch;
                     metrics.recordLeaseLocalHit();
-                    publishToKafka(props.getKafka().getBillingTopic(),
-                            new BillingMessagePayload(eventId, camp.advertiserId(), camp.campaignId(), bizDate, eventType, costMicros, true));
+                    publishBillingPayloadReliably(props.getKafka().getBillingTopic(),
+                            new BillingMessagePayload(eventId, camp.advertiserId(), camp.campaignId(), bizDate, eventType, costMicros, true, nodeId, epochSnap, MDC.get(TraceIdFilter.MDC_TRACE_KEY)));
                     metrics.recordBillingRequest(BillingMode.V3_LEASE_MICROBATCH.name(), "ACCEPTED_LOCAL_LEASE");
                     return new BillingDecision(true, "ACCEPTED", "V3_LOCAL_LEASE_CAS", costMicros);
                 }
@@ -222,7 +254,9 @@ public class RealtimeBillingEngine {
     private BillingDecision acquireSliceOrTailUnderLock(String eventId, CampaignStatusCache.CampaignSnapshot camp,
                                                         String eventType, long costMicros, LocalDate bizDate,
                                                         long desiredSlice, LeaseBucket bucket) {
-        LuaDeductResult res = executeRedisQuotaLuaWithCircuitBreaker(eventId, camp, costMicros, desiredSlice, bizDate);
+        long curLocalRem = Math.max(0L, bucket.remainingMicros.get());
+        LuaDeductResult res = executeRedisQuotaLuaWithCircuitBreaker(
+                eventId, camp, costMicros, desiredSlice, curLocalRem, bizDate, nodeId, props.getBilling().getLeaseTtlMs());
         if (res.fallbackTriggered()) {
             return handleEmergencyFallback(eventId, camp, eventType, costMicros, bizDate, BillingMode.V3_LEASE_MICROBATCH);
         }
@@ -232,7 +266,6 @@ public class RealtimeBillingEngine {
         }
         if (res.code() < 0) {
             localEventDedup.invalidate(eventId);
-            // Return any tiny leftover fragment < costMicros before marking exhausted
             drainBucketToRedis(bucket);
             handleQuotaRejectionPause(camp.campaignId(), res.tag());
             metrics.recordBillingRequest(BillingMode.V3_LEASE_MICROBATCH.name(), "REJECTED");
@@ -240,21 +273,22 @@ public class RealtimeBillingEngine {
         }
 
         if (res.code() == 1) {
+            bucket.unreportedConsumedMicros.set(0L);
+            bucket.currentEpoch = res.leaseEpoch();
             if (res.extraLeaseMicros() > 0) {
                 bucket.remainingMicros.addAndGet(res.extraLeaseMicros());
             }
             metrics.recordLeaseAcquire();
-            publishToKafka(props.getKafka().getBillingTopic(),
-                    new BillingMessagePayload(eventId, camp.advertiserId(), camp.campaignId(), bizDate, eventType, costMicros, true));
+            publishBillingPayloadReliably(props.getKafka().getBillingTopic(),
+                    new BillingMessagePayload(eventId, camp.advertiserId(), camp.campaignId(), bizDate, eventType, costMicros, true, nodeId, res.leaseEpoch(), MDC.get(TraceIdFilter.MDC_TRACE_KEY)));
             metrics.recordBillingRequest(BillingMode.V3_LEASE_MICROBATCH.name(), "ACCEPTED_LEASE_ACQUIRE");
             return new BillingDecision(true, "ACCEPTED", "V3_QUOTA_LEASE_REFILL", costMicros);
         }
 
-        // res.code() == 2 -> Tail <= 15% centralized Lua atomic deduction
         metrics.recordCentralLuaHit();
         handleExhaustionTag(camp.campaignId(), res.tag());
-        publishToKafka(props.getKafka().getBillingTopic(),
-                new BillingMessagePayload(eventId, camp.advertiserId(), camp.campaignId(), bizDate, eventType, costMicros, true));
+        publishBillingPayloadReliably(props.getKafka().getBillingTopic(),
+                new BillingMessagePayload(eventId, camp.advertiserId(), camp.campaignId(), bizDate, eventType, costMicros, true, nodeId, 0L, MDC.get(TraceIdFilter.MDC_TRACE_KEY)));
         metrics.recordBillingRequest(BillingMode.V3_LEASE_MICROBATCH.name(), "ACCEPTED_TAIL_LUA");
         return new BillingDecision(true, "ACCEPTED", "V3_TAIL_CENTRAL_LUA", costMicros);
     }
@@ -266,58 +300,196 @@ public class RealtimeBillingEngine {
                 return false;
             }
             if (bucket.remainingMicros.compareAndSet(cur, cur - costMicros)) {
+                bucket.unreportedConsumedMicros.addAndGet(costMicros);
                 return true;
             }
         }
     }
 
-    private record LuaDeductResult(long code, long extraLeaseMicros, String tag, boolean fallbackTriggered) {}
+    public record LuaDeductResult(long code, long extraLeaseMicros, String tag, long leaseEpoch, boolean fallbackTriggered) {}
+
+    /**
+     * Exposed package/public helper to allow deterministic multi-node crash & fencing simulation in integration tests.
+     */
+    @SuppressWarnings("unchecked")
+    public LuaDeductResult acquireRawLeaseAsNode(String customNodeId, String eventId,
+                                                 CampaignStatusCache.CampaignSnapshot camp,
+                                                 long costMicros, long sliceMicros,
+                                                 long ttlMs, LocalDate bizDate) {
+        return acquireRawLeaseAsNode(customNodeId, eventId, camp, costMicros, sliceMicros, 0L, ttlMs, bizDate);
+    }
 
     @SuppressWarnings("unchecked")
+    public LuaDeductResult acquireRawLeaseAsNode(String customNodeId, String eventId,
+                                                 CampaignStatusCache.CampaignSnapshot camp,
+                                                 long costMicros, long sliceMicros,
+                                                 long curLocalRemMicros,
+                                                 long ttlMs, LocalDate bizDate) {
+        long tailThreshold = (long) (camp.dailyBudgetMicros() * props.getBilling().getTailBudgetRatio());
+        long expireAtMs = System.currentTimeMillis() + ttlMs;
+        List<Object> raw = redisTemplate.execute(
+                acquireLeaseOrDeductScript,
+                List.of(
+                        RedisKeyHelper.balKey(camp.advertiserId()),
+                        RedisKeyHelper.advSpentKey(bizDate, camp.advertiserId()),
+                        RedisKeyHelper.advCapKey(camp.advertiserId()),
+                        RedisKeyHelper.campSpentKey(bizDate, camp.campaignId()),
+                        RedisKeyHelper.campCapKey(camp.campaignId()),
+                        RedisKeyHelper.campStatusKey(camp.campaignId()),
+                        RedisKeyHelper.dedupKey(bizDate, eventId),
+                        RedisKeyHelper.leaseHoldKey(bizDate, camp.campaignId()),
+                        RedisKeyHelper.leaseExpKey(bizDate),
+                        RedisKeyHelper.leaseEpochKey(bizDate, camp.campaignId())
+                ),
+                String.valueOf(costMicros),
+                String.valueOf(sliceMicros),
+                String.valueOf(tailThreshold),
+                String.valueOf(DEDUP_TTL_SECONDS),
+                customNodeId,
+                String.valueOf(expireAtMs),
+                String.valueOf(curLocalRemMicros)
+        );
+        if (raw == null || raw.size() < 4) {
+            throw new IllegalStateException("Unexpected empty Lua response");
+        }
+        long code = ((Number) raw.get(0)).longValue();
+        long extra = ((Number) raw.get(1)).longValue();
+        String tag = String.valueOf(raw.get(2));
+        long epoch = ((Number) raw.get(3)).longValue();
+        return new LuaDeductResult(code, extra, tag, epoch, false);
+    }
+
     private LuaDeductResult executeRedisQuotaLuaWithCircuitBreaker(
             String eventId, CampaignStatusCache.CampaignSnapshot camp,
-            long costMicros, long sliceMicros, LocalDate bizDate) {
+            long costMicros, long sliceMicros, long curLocalRemMicros,
+            LocalDate bizDate, String targetNodeId, long ttlMs) {
         Entry redisEntry = null;
         try {
             redisEntry = SphU.entry(InfraConfig.SENTINEL_REDIS_QUOTA_RESOURCE);
             if (simulateRedisOutage) {
                 throw new RuntimeException("Simulated Redis timeout/connection failure");
             }
-            long tailThreshold = (long) (camp.dailyBudgetMicros() * props.getBilling().getTailBudgetRatio());
-            List<Object> raw = redisTemplate.execute(
-                    acquireLeaseOrDeductScript,
-                    List.of(
-                            RedisKeyHelper.balKey(camp.advertiserId()),
-                            RedisKeyHelper.advSpentKey(bizDate, camp.advertiserId()),
-                            RedisKeyHelper.advCapKey(camp.advertiserId()),
-                            RedisKeyHelper.campSpentKey(bizDate, camp.campaignId()),
-                            RedisKeyHelper.campCapKey(camp.campaignId()),
-                            RedisKeyHelper.campStatusKey(camp.campaignId()),
-                            RedisKeyHelper.dedupKey(bizDate, eventId)
-                    ),
-                    String.valueOf(costMicros),
-                    String.valueOf(sliceMicros),
-                    String.valueOf(tailThreshold),
-                    String.valueOf(DEDUP_TTL_SECONDS)
-            );
-            if (raw == null || raw.size() < 3) {
-                throw new IllegalStateException("Unexpected empty Lua response");
-            }
-            long code = ((Number) raw.get(0)).longValue();
-            long extra = ((Number) raw.get(1)).longValue();
-            String tag = String.valueOf(raw.get(2));
-            return new LuaDeductResult(code, extra, tag, false);
+            return acquireRawLeaseAsNode(targetNodeId, eventId, camp, costMicros, sliceMicros, curLocalRemMicros, ttlMs, bizDate);
         } catch (BlockException degraded) {
-            return new LuaDeductResult(0, 0, "SENTINEL_DEGRADED", true);
+            return new LuaDeductResult(0, 0, "SENTINEL_DEGRADED", 0L, true);
         } catch (Throwable ex) {
             Tracer.trace(ex);
             log.warn("Redis quota Lua failed, entering Sentinel emergency fallback: {}", ex.getMessage());
-            return new LuaDeductResult(0, 0, "REDIS_ERROR_FALLBACK", true);
+            return new LuaDeductResult(0, 0, "REDIS_ERROR_FALLBACK", 0L, true);
         } finally {
             if (redisEntry != null) {
                 redisEntry.exit();
             }
         }
+    }
+
+    /**
+     * Periodic lease heartbeat & consumed-offset reporting:
+     * Extends active lease TTL in Redis; if Redis reports our lease epoch was fenced after a long JVM GC STW pause,
+     * immediately self-fences (zeroes local remainingMicros) to prevent split-brain double-spend!
+     */
+    @Scheduled(fixedDelay = 2000L)
+    @SuppressWarnings("unchecked")
+    public void heartbeatActiveLeases() {
+        long newExpireAt = System.currentTimeMillis() + props.getBilling().getLeaseTtlMs();
+        for (LeaseBucket bucket : leaseBuckets.values()) {
+            long rem = bucket.remainingMicros.get();
+            long consumedDelta = bucket.unreportedConsumedMicros.getAndSet(0L);
+            if (rem <= 0 && consumedDelta <= 0) {
+                continue;
+            }
+            try {
+                List<Object> res = redisTemplate.execute(
+                        leaseHeartbeatScript,
+                        List.of(
+                                RedisKeyHelper.leaseHoldKey(bucket.bizDate, bucket.campaignId),
+                                RedisKeyHelper.leaseExpKey(bucket.bizDate)
+                        ),
+                        nodeId,
+                        String.valueOf(consumedDelta),
+                        String.valueOf(bucket.currentEpoch),
+                        String.valueOf(newExpireAt),
+                        bucket.zsetMember(nodeId)
+                );
+                if (res != null && !res.isEmpty() && ((Number) res.get(0)).longValue() < 0) {
+                    long dropped = bucket.remainingMicros.getAndSet(0L);
+                    log.warn("Self-fenced stale local lease ({} micros) on campaign {} due to {}",
+                            dropped, bucket.campaignId, res.get(2));
+                }
+            } catch (Exception e) {
+                bucket.unreportedConsumedMicros.addAndGet(consumedDelta);
+                log.warn("Lease heartbeat failed for campaign {}: {}", bucket.campaignId, e.getMessage());
+            }
+        }
+    }
+
+    /**
+     * Distributed Dead-Node Lease Reaper:
+     * Reclaims un-acked quota from crashed (kill -9 / OOM) or GC-frozen gateway nodes after lease TTL expires,
+     * restoring funds to Redis online balance & campaign daily budget and recording a monotonic Fencing Token!
+     */
+    @Scheduled(fixedDelay = 2000L)
+    public long reapExpiredDeadNodeLeases() {
+        return reapExpiredDeadNodeLeasesForDate(LocalDate.now());
+    }
+
+    @SuppressWarnings("unchecked")
+    public long reapExpiredDeadNodeLeasesForDate(LocalDate bizDate) {
+        long nowMs = System.currentTimeMillis();
+        String expKey = RedisKeyHelper.leaseExpKey(bizDate);
+        Set<String> expiredMembers;
+        try {
+            expiredMembers = redisTemplate.opsForZSet().rangeByScore(expKey, 0, nowMs);
+        } catch (Exception e) {
+            return 0L;
+        }
+        if (expiredMembers == null || expiredMembers.isEmpty()) {
+            return 0L;
+        }
+        long totalReaped = 0L;
+        for (String member : expiredMembers) {
+            String[] parts = member.split(":", 3);
+            if (parts.length < 3) {
+                continue;
+            }
+            long advId = Long.parseLong(parts[0]);
+            long campId = Long.parseLong(parts[1]);
+            String deadNodeId = parts[2];
+            try {
+                List<Object> res = redisTemplate.execute(
+                        reapExpiredLeaseScript,
+                        List.of(
+                                expKey,
+                                RedisKeyHelper.leaseHoldKey(bizDate, campId),
+                                RedisKeyHelper.leaseFencedKey(bizDate, campId, deadNodeId),
+                                RedisKeyHelper.balKey(advId),
+                                RedisKeyHelper.advSpentKey(bizDate, advId),
+                                RedisKeyHelper.campSpentKey(bizDate, campId),
+                                RedisKeyHelper.campCapKey(campId),
+                                RedisKeyHelper.campStatusKey(campId)
+                        ),
+                        member,
+                        deadNodeId,
+                        String.valueOf(nowMs)
+                );
+                if (res != null && res.size() >= 3 && ((Number) res.get(0)).longValue() == 1L) {
+                    long reaped = ((Number) res.get(1)).longValue();
+                    String tag = String.valueOf(res.get(2));
+                    totalReaped += reaped;
+                    metrics.recordDeadLeaseReaped(reaped);
+                    if ("REAPED_AND_RESUMED".equals(tag)) {
+                        campaignBudgetService.updateCampaignStatus(campId, CampaignStatus.ACTIVE);
+                    } else {
+                        statusCache.publishInvalidate(campId);
+                    }
+                    log.info("Reaped {} micros of expired quota lease from dead node {} on campaign {} ({})",
+                            reaped, deadNodeId, campId, tag);
+                }
+            } catch (Exception e) {
+                log.warn("Failed to reap expired lease member {}: {}", member, e.getMessage());
+            }
+        }
+        return totalReaped;
     }
 
     private BillingDecision handleEmergencyFallback(String eventId, CampaignStatusCache.CampaignSnapshot camp,
@@ -334,8 +506,8 @@ public class RealtimeBillingEngine {
             }
             if (used.compareAndSet(cur, cur + costMicros)) {
                 metrics.recordEmergencyFallback();
-                publishToKafka(props.getKafka().getBillingTopic(),
-                        new BillingMessagePayload(eventId, camp.advertiserId(), camp.campaignId(), bizDate, eventType, costMicros, false));
+                publishBillingPayloadReliably(props.getKafka().getBillingTopic(),
+                        new BillingMessagePayload(eventId, camp.advertiserId(), camp.campaignId(), bizDate, eventType, costMicros, false, nodeId, 0L, MDC.get(TraceIdFilter.MDC_TRACE_KEY)));
                 metrics.recordBillingRequest(mode.name(), "ACCEPTED_EMERGENCY_FALLBACK");
                 return new BillingDecision(true, "ACCEPTED_DEGRADED", "SENTINEL_EMERGENCY_QUOTA", costMicros);
             }
@@ -362,13 +534,68 @@ public class RealtimeBillingEngine {
         }
     }
 
-    private void publishToKafka(String topic, BillingMessagePayload payload) {
-        try {
-            String json = objectMapper.writeValueAsString(payload);
-            kafkaTemplate.send(topic, String.valueOf(payload.advertiserId()), json);
-        } catch (JsonProcessingException e) {
-            throw new IllegalStateException("Failed to serialize billing payload", e);
+    /**
+     * Zero-loss Kafka publishing with automatic MySQL Outbox fallback + zero-reflection compact JSON serialization:
+     * If Kafka broker is unreachable or async send callback fails, persists event into outbox_event for background replay!
+     */
+    public void publishBillingPayloadReliably(String topic, BillingMessagePayload p) {
+        String json = serializeFastJson(p);
+        if (simulateKafkaOutage) {
+            persistFallbackOutbox(topic, p, json);
+            return;
         }
+        try {
+            ProducerRecord<String, String> record = new ProducerRecord<>(topic, String.valueOf(p.advertiserId()), json);
+            if (p.traceId() != null && !p.traceId().isBlank()) {
+                record.headers().add(TraceIdFilter.TRACE_HEADER, p.traceId().getBytes(StandardCharsets.UTF_8));
+            }
+            kafkaTemplate.send(record).whenComplete((res, ex) -> {
+                if (ex != null) {
+                    log.warn("Async Kafka send failed for event {}, falling back to local MySQL Outbox: {}",
+                            p.eventId(), ex.getMessage());
+                    persistFallbackOutbox(topic, p, json);
+                }
+            });
+        } catch (Exception syncEx) {
+            log.warn("Sync Kafka send failed for event {}, falling back to local MySQL Outbox: {}",
+                    p.eventId(), syncEx.getMessage());
+            persistFallbackOutbox(topic, p, json);
+        }
+    }
+
+    private void persistFallbackOutbox(String topic, BillingMessagePayload p, String json) {
+        try {
+            OutboxEvent outbox = new OutboxEvent();
+            outbox.setEventKey("BILLING_FALLBACK:" + p.eventId());
+            outbox.setTopic(topic);
+            outbox.setShardingKey(String.valueOf(p.advertiserId()));
+            outbox.setPayload(json);
+            outbox.setStatus("PENDING");
+            outbox.setRetryCount(0);
+            outboxMapper.insertOutbox(outbox);
+            metrics.recordKafkaOutboxFallback();
+        } catch (DuplicateKeyException ignored) {
+        }
+    }
+
+    private static String serializeFastJson(BillingMessagePayload p) {
+        StringBuilder sb = new StringBuilder(192);
+        sb.append("{\"eventId\":\"").append(p.eventId())
+          .append("\",\"advertiserId\":").append(p.advertiserId())
+          .append(",\"campaignId\":").append(p.campaignId())
+          .append(",\"bizDate\":\"").append(p.bizDate())
+          .append("\",\"eventType\":\"").append(p.eventType())
+          .append("\",\"rawCostMicros\":").append(p.rawCostMicros())
+          .append(",\"redisPreDeducted\":").append(p.redisPreDeducted());
+        if (p.nodeId() != null) {
+            sb.append(",\"nodeId\":\"").append(p.nodeId()).append('"');
+        }
+        sb.append(",\"leaseEpoch\":").append(p.leaseEpoch());
+        if (p.traceId() != null) {
+            sb.append(",\"traceId\":\"").append(p.traceId()).append('"');
+        }
+        sb.append('}');
+        return sb.toString();
     }
 
     public long recallCampaignLease(long campaignId) {
@@ -393,18 +620,20 @@ public class RealtimeBillingEngine {
 
     private long drainBucketToRedis(LeaseBucket bucket) {
         long unused = bucket.remainingMicros.getAndSet(0L);
-        if (unused <= 0) {
-            return 0L;
-        }
+        bucket.unreportedConsumedMicros.set(0L);
         try {
             redisTemplate.execute(
                     releaseLeaseScript,
                     List.of(
                             RedisKeyHelper.balKey(bucket.advertiserId),
                             RedisKeyHelper.advSpentKey(bucket.bizDate, bucket.advertiserId),
-                            RedisKeyHelper.campSpentKey(bucket.bizDate, bucket.campaignId)
+                            RedisKeyHelper.campSpentKey(bucket.bizDate, bucket.campaignId),
+                            RedisKeyHelper.leaseHoldKey(bucket.bizDate, bucket.campaignId),
+                            RedisKeyHelper.leaseExpKey(bucket.bizDate)
                     ),
-                    String.valueOf(unused)
+                    String.valueOf(unused),
+                    nodeId,
+                    bucket.zsetMember(nodeId)
             );
         } catch (Exception e) {
             log.warn("Failed to release unused lease {} for campaign {}: {}", unused, bucket.campaignId, e.getMessage());
@@ -413,6 +642,7 @@ public class RealtimeBillingEngine {
     }
 
     public void resetLocalBenchmarkState() {
+        recallAllLeases();
         leaseBuckets.clear();
         emergencyFallbackUsed.clear();
         localEventDedup.invalidateAll();

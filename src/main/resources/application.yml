@@ -71,6 +71,10 @@ adledger:
     tail-budget-ratio: 0.15
     # Per-lease slice size in micros (e.g. 5.00 CNY = 5,000,000 micros)
     lease-slice-micros: 5000000
+    # Distributed lease TTL before reaper reclaims crashed/GC-frozen node quota
+    lease-ttl-ms: 8000
+    # RTB two-phase reservation HashedWheelTimer timeout
+    rtb-reservation-ttl-ms: 60000
     # Max single click/impression bid ratio vs slice to allow local lease
     max-bid-to-slice-ratio: 0.50
     # Sentinel QPS limit on real-time billing endpoint
@@ -80,3 +84,4 @@ adledger:
   kafka:
     billing-topic: ad-billing-events
     billing-single-topic: ad-billing-single-events
+    billing-dlt-topic: ad-billing-events.DLT

@@ -6,6 +6,7 @@ import com.adledger.application.campaign.CampaignBudgetService;
 import com.adledger.application.metrics.AdLedgerMetrics;
 import com.adledger.application.recon.ReconciliationAndStatementService;
 import com.adledger.application.refund.AntiFraudRefundService;
+import com.adledger.application.rtb.RtbTwoPhaseReservationService;
 import com.adledger.domain.AccountType;
 import com.adledger.domain.BillingMode;
 import com.adledger.domain.entity.AdCampaign;
@@ -40,10 +41,17 @@ public class AdLedgerController {
                                   Long costMicros, LocalDate bizDate, BillingMode mode) {}
     public record AntiFraudReverseReq(@NotBlank String eventId, long advertiserId, long campaignId,
                                       LocalDate eventBizDate, @NotBlank String reason, LocalDate judgeDate) {}
+    public record RtbReserveReq(@NotBlank String reservationId, @Min(1) long campaignId,
+                                @Min(1) long maxBidMicros, Long ttlMs, LocalDate bizDate) {}
+    public record RtbCommitReq(@NotBlank String reservationId, @Min(1) long campaignId,
+                               @Min(1) long clearingPriceMicros, String eventType, LocalDate bizDate) {}
+    public record RtbCancelReq(@NotBlank String reservationId, @Min(1) long advertiserId,
+                               @Min(1) long campaignId, LocalDate bizDate) {}
 
     private final AccountLedgerService accountService;
     private final CampaignBudgetService campaignService;
     private final RealtimeBillingEngine billingEngine;
+    private final RtbTwoPhaseReservationService rtbService;
     private final AntiFraudRefundService refundService;
     private final ReconciliationAndStatementService reconService;
     private final SubAccountMapper subAccountMapper;
@@ -53,6 +61,7 @@ public class AdLedgerController {
     public AdLedgerController(AccountLedgerService accountService,
                               CampaignBudgetService campaignService,
                               RealtimeBillingEngine billingEngine,
+                              RtbTwoPhaseReservationService rtbService,
                               AntiFraudRefundService refundService,
                               ReconciliationAndStatementService reconService,
                               SubAccountMapper subAccountMapper,
@@ -61,6 +70,7 @@ public class AdLedgerController {
         this.accountService = accountService;
         this.campaignService = campaignService;
         this.billingEngine = billingEngine;
+        this.rtbService = rtbService;
         this.refundService = refundService;
         this.reconService = reconService;
         this.subAccountMapper = subAccountMapper;
@@ -141,6 +151,21 @@ public class AdLedgerController {
         BillingMode effectiveMode = (req.mode() != null) ? req.mode() : BillingMode.V3_LEASE_MICROBATCH;
         return billingEngine.processBillingEvent(
                 req.eventId(), req.campaignId(), req.eventType(), req.costMicros(), req.bizDate(), effectiveMode);
+    }
+
+    @PostMapping("/billing/rtb/reserve")
+    public RtbTwoPhaseReservationService.ReserveResult reserveRtb(@Valid @RequestBody RtbReserveReq req) {
+        return rtbService.reserve(req.reservationId(), req.campaignId(), req.maxBidMicros(), req.ttlMs(), req.bizDate());
+    }
+
+    @PostMapping("/billing/rtb/commit")
+    public RtbTwoPhaseReservationService.CommitResult commitRtb(@Valid @RequestBody RtbCommitReq req) {
+        return rtbService.commit(req.reservationId(), req.campaignId(), req.clearingPriceMicros(), req.eventType(), req.bizDate());
+    }
+
+    @PostMapping("/billing/rtb/cancel")
+    public RtbTwoPhaseReservationService.CancelResult cancelRtb(@Valid @RequestBody RtbCancelReq req) {
+        return rtbService.cancelOrExpire(req.reservationId(), req.advertiserId(), req.campaignId(), req.bizDate(), false);
     }
 
     @PostMapping("/antifraud/reverse")

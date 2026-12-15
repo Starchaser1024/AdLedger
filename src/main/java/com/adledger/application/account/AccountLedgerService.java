@@ -390,17 +390,40 @@ public class AccountLedgerService {
         Set<Long> exhaustedBudgetCampaigns = new HashSet<>();
         boolean[] balanceExhausted = new boolean[]{false};
 
+        // Memoized Fencing Token lookup across micro-batch: blocks stale GC-paused nodes whose lease epoch was reaped
+        Map<String, Long> fencedEpochMemo = new HashMap<>();
+        List<BillingMessagePayload> unfencedBatch = new ArrayList<>(batch.size());
+        for (BillingMessagePayload item : batch) {
+            if (item.nodeId() != null && !item.nodeId().isBlank() && item.leaseEpoch() > 0) {
+                String fKey = RedisKeyHelper.leaseFencedKey(item.bizDate(), item.campaignId(), item.nodeId());
+                long maxFenced = fencedEpochMemo.computeIfAbsent(fKey, k -> {
+                    String val = redisTemplate.opsForValue().get(k);
+                    return (val != null && !val.isBlank()) ? Long.parseLong(val) : 0L;
+                });
+                if (item.leaseEpoch() <= maxFenced) {
+                    log.warn("Fencing Token rejected split-brain billing event {} from stale node {} (epoch={} <= fenced={})",
+                            item.eventId(), item.nodeId(), item.leaseEpoch(), maxFenced);
+                    metrics.recordFencedSplitBrainDrop();
+                    continue;
+                }
+            }
+            unfencedBatch.add(item);
+        }
+        if (unfencedBatch.isEmpty()) {
+            return;
+        }
+
         txTemplate.executeWithoutResult(status -> {
-            List<String> eventIds = batch.stream().map(BillingMessagePayload::eventId).distinct().toList();
+            List<String> eventIds = unfencedBatch.stream().map(BillingMessagePayload::eventId).distinct().toList();
             List<BillingEvent> existing = billingEventMapper.findByEventIdsForUpdate(eventIds);
             Map<String, BillingEvent> existingMap = new HashMap<>();
             for (BillingEvent e : existing) {
                 existingMap.put(e.getEventId(), e);
             }
 
-            List<BillingMessagePayload> toProcess = new ArrayList<>(batch.size());
+            List<BillingMessagePayload> toProcess = new ArrayList<>(unfencedBatch.size());
             Set<String> seenInBatch = new HashSet<>();
-            for (BillingMessagePayload item : batch) {
+            for (BillingMessagePayload item : unfencedBatch) {
                 if (!seenInBatch.add(item.eventId())) {
                     continue;
                 }
