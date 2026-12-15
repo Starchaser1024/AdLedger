@@ -13,16 +13,21 @@ import org.springframework.stereotype.Component;
 import org.springframework.web.context.request.RequestContextHolder;
 import org.springframework.web.context.request.ServletRequestAttributes;
 
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.time.Duration;
+import java.util.HexFormat;
 import java.util.List;
 
 /**
- * Spring AOP + Redis Lua Three-State API Idempotency Aspect:
+ * Spring AOP + Redis Lua Three-State API Idempotency Aspect with SHA-256 Request Fingerprint Verification:
  * 1. First request (ABSENT -> PROCESSING): acquires short lock and executes controller;
- *    - on success: caches COMPLETED:<json> for ttlSeconds;
+ *    - on success: caches COMPLETED:<sha256(method|uri|args)>:<json> for ttlSeconds;
  *    - on exception: immediately deletes PROCESSING lock so legitimate client retries are not blocked!
  * 2. In-flight concurrent duplicate (PROCESSING): rejects immediately with HTTP 409 Conflict!
- * 3. Completed duplicate retry (COMPLETED:<json>): short-circuits controller and replays cached response in <0.2ms!
+ * 3. Completed duplicate retry (COMPLETED:...):
+ *    - if request URI or payload SHA-256 differs: rejects with HTTP 422 Unprocessable Entity (prevents cross-endpoint or tampered-amount key reuse)!
+ *    - if fingerprint matches: short-circuits controller and replays cached response in <0.2ms!
  */
 @Aspect
 @Component
@@ -56,6 +61,7 @@ public class IdempotencyAspect {
             return pjp.proceed();
         }
 
+        String fingerprint = computeRequestFingerprint(req, pjp.getArgs());
         String redisKey = "ad:idem:" + idempotent.prefix() + ":" + idemKey.trim();
         List<Object> luaRes = redisTemplate.execute(
                 acquireScript,
@@ -71,7 +77,17 @@ public class IdempotencyAspect {
             throw new IdempotencyConflictException("Duplicate request with Idempotency-Key '" + idemKey + "' is currently PROCESSING");
         }
         if (stateCode == 3L) {
-            String cachedJson = String.valueOf(luaRes.get(1));
+            String rawPayload = String.valueOf(luaRes.get(1));
+            int sep = rawPayload.indexOf(':');
+            String cachedJson = rawPayload;
+            if (sep == 64) {
+                String cachedFingerprint = rawPayload.substring(0, 64);
+                if (!cachedFingerprint.equals(fingerprint)) {
+                    throw new IdempotencyPayloadMismatchException(
+                            "Idempotency-Key '" + idemKey + "' was already used with a different endpoint or request payload");
+                }
+                cachedJson = rawPayload.substring(65);
+            }
             MethodSignature sig = (MethodSignature) pjp.getSignature();
             return objectMapper.readValue(cachedJson, sig.getReturnType());
         }
@@ -79,12 +95,34 @@ public class IdempotencyAspect {
         try {
             Object result = pjp.proceed();
             String json = objectMapper.writeValueAsString(result);
-            redisTemplate.opsForValue().set(redisKey, "COMPLETED:" + json, Duration.ofSeconds(idempotent.ttlSeconds()));
+            redisTemplate.opsForValue().set(
+                    redisKey,
+                    "COMPLETED:" + fingerprint + ":" + json,
+                    Duration.ofSeconds(idempotent.ttlSeconds())
+            );
             return result;
         } catch (Throwable ex) {
-            // Release PROCESSING lock on business/system error so client can safely retry
             redisTemplate.delete(redisKey);
             throw ex;
+        }
+    }
+
+    private String computeRequestFingerprint(HttpServletRequest req, Object[] args) {
+        try {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            md.update((req.getMethod() + "|" + req.getRequestURI() + "|").getBytes(StandardCharsets.UTF_8));
+            if (args != null) {
+                for (Object arg : args) {
+                    if (arg instanceof HttpServletRequest) {
+                        continue;
+                    }
+                    md.update(objectMapper.writeValueAsBytes(arg));
+                    md.update((byte) '|');
+                }
+            }
+            return HexFormat.of().formatHex(md.digest());
+        } catch (Exception e) {
+            return "0".repeat(64);
         }
     }
 }

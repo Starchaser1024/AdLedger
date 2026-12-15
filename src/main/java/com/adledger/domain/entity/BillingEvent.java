@@ -17,6 +17,8 @@ public class BillingEvent {
     private Long platformCompMicros;
     private String status;
     private String cancelReason;
+    private String grantLotSlices;
+    private String deductToken;
     private LocalDateTime createdAt;
     private LocalDateTime updatedAt;
 
@@ -46,6 +48,10 @@ public class BillingEvent {
     public void setStatus(String status) { this.status = status; }
     public String getCancelReason() { return cancelReason; }
     public void setCancelReason(String cancelReason) { this.cancelReason = cancelReason; }
+    public String getGrantLotSlices() { return grantLotSlices; }
+    public void setGrantLotSlices(String grantLotSlices) { this.grantLotSlices = grantLotSlices; }
+    public String getDeductToken() { return deductToken; }
+    public void setDeductToken(String deductToken) { this.deductToken = deductToken; }
     public LocalDateTime getCreatedAt() { return createdAt; }
     public void setCreatedAt(LocalDateTime createdAt) { this.createdAt = createdAt; }
     public LocalDateTime getUpdatedAt() { return updatedAt; }

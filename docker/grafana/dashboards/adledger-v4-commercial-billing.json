@@ -1,0 +1,119 @@
+{
+  "annotations": { "list": [] },
+  "editable": true,
+  "fiscalYearStartMonth": 0,
+  "graphTooltip": 1,
+  "id": null,
+  "links": [],
+  "panels": [
+    {
+      "datasource": { "type": "prometheus", "uid": "Prometheus" },
+      "fieldConfig": { "defaults": { "unit": "reqps" }, "overrides": [] },
+      "gridPos": { "h": 8, "w": 8, "x": 0, "y": 0 },
+      "id": 1,
+      "title": "Real-Time Billing Throughput (QPS by Outcome)",
+      "type": "timeseries",
+      "targets": [
+        {
+          "expr": "sum by (instance, outcome) (rate(adledger_billing_requests_total[30s]))",
+          "legendFormat": "{{instance}} - {{outcome}}",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "Prometheus" },
+      "fieldConfig": { "defaults": { "unit": "s" }, "overrides": [] },
+      "gridPos": { "h": 8, "w": 8, "x": 8, "y": 0 },
+      "id": 2,
+      "title": "HTTP Billing API P50 / P99 Latency",
+      "type": "timeseries",
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.99, sum by (le, instance) (rate(http_server_requests_seconds_bucket{uri=\"/api/v1/billing/events\"}[30s])))",
+          "legendFormat": "{{instance}} P99",
+          "refId": "A"
+        },
+        {
+          "expr": "histogram_quantile(0.50, sum by (le, instance) (rate(http_server_requests_seconds_bucket{uri=\"/api/v1/billing/events\"}[30s])))",
+          "legendFormat": "{{instance}} P50",
+          "refId": "B"
+        }
+      ]
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "Prometheus" },
+      "fieldConfig": { "defaults": { "unit": "percent", "max": 100, "min": 0 }, "overrides": [] },
+      "gridPos": { "h": 8, "w": 8, "x": 16, "y": 0 },
+      "id": 3,
+      "title": "Local Quota Lease CAS Hit Ratio & Group-Commit Ratio",
+      "type": "stat",
+      "targets": [
+        {
+          "expr": "100 * sum(adledger_lease_local_hits_gauge) / clamp_min(sum(adledger_lease_local_hits_gauge) + sum(adledger_lease_acquires_gauge) + sum(adledger_central_lua_hits_gauge), 1)",
+          "legendFormat": "Local Lease Hit %",
+          "refId": "A"
+        },
+        {
+          "expr": "sum(adledger_microbatch_events_gauge) / clamp_min(sum(adledger_microbatch_flushes_gauge), 1)",
+          "legendFormat": "DB Group-Commit Compression (x)",
+          "refId": "B"
+        }
+      ]
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "Prometheus" },
+      "fieldConfig": { "defaults": { "unit": "none" }, "overrides": [] },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 8 },
+      "id": 4,
+      "title": "Financial Safety Invariants (Over-Delivery Comp, Fenced Split-Brain Drops, Recon Diffs)",
+      "type": "timeseries",
+      "targets": [
+        {
+          "expr": "sum(adledger_billing_overdelivery_comp_micros_total) / 1000000",
+          "legendFormat": "Platform Over-Delivery Comp (CNY)",
+          "refId": "A"
+        },
+        {
+          "expr": "sum(adledger_fenced_splitbrain_drops_total)",
+          "legendFormat": "Fenced Split-Brain Stale Drops",
+          "refId": "B"
+        },
+        {
+          "expr": "sum(adledger_recon_diff_total)",
+          "legendFormat": "5-Way Reconciliation Discrepancies",
+          "refId": "C"
+        }
+      ]
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "Prometheus" },
+      "fieldConfig": { "defaults": { "unit": "bytes" }, "overrides": [] },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 8 },
+      "id": 5,
+      "title": "JVM Generational ZGC Heap & Dead-Node Lease Reclaimed (CNY)",
+      "type": "timeseries",
+      "targets": [
+        {
+          "expr": "sum by (instance) (jvm_memory_used_bytes{area=\"heap\"})",
+          "legendFormat": "{{instance}} Heap Used",
+          "refId": "A"
+        },
+        {
+          "expr": "sum(adledger_lease_reaped_micros_total) / 1000000",
+          "legendFormat": "Reclaimed Dead-Node Quota (CNY)",
+          "refId": "B"
+        }
+      ]
+    }
+  ],
+  "refresh": "5s",
+  "schemaVersion": 39,
+  "tags": ["adledger", "billing", "fintech", "java21"],
+  "templating": { "list": [] },
+  "time": { "from": "now-15m", "to": "now" },
+  "timezone": "browser",
+  "title": "AdLedger v4.0 — Commercial Ad Billing, Quota Leasing & 5-Way Clearing Ledger",
+  "uid": "adledger-v4-main",
+  "version": 1
+}

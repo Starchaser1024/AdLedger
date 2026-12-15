@@ -1,9 +1,11 @@
--- RTB Two-Phase TCC Confirm (Commit): settles GSP second-price clearing cost & refunds (maxBid - clearing) surplus
--- KEYS[1]: ad:rtb:resv:{reservationId}
--- KEYS[2]: ad:bal:{advId}
--- KEYS[3]: ad:adv:spent:{bizDate}:{advId}
--- KEYS[4]: ad:camp:spent:{bizDate}:{campId}
+-- AdLedger v4.0: RTB Two-Phase TCC Confirm (Commit) with Durable Expiration ZSET Cleanup ({adv:<advId>})
+-- KEYS[1]: ad:{adv:<advId>}:rtb:resv:<reservationId>
+-- KEYS[2]: ad:{adv:<advId>}:bal
+-- KEYS[3]: ad:{adv:<advId>}:adv:spent:<bizDate>
+-- KEYS[4]: ad:{adv:<advId>}:camp:spent:<bizDate>:<campId>
+-- KEYS[5]: ad:{adv:<advId>}:rtb:exp:<bizDate>
 -- ARGV[1]: clearingPriceMicros
+-- ARGV[2]: expMember ("<advId>:<campId>:<reservationId>")
 
 local state = redis.call('HGET', KEYS[1], 'state')
 if not state then
@@ -43,4 +45,5 @@ if surplus > 0 then
 end
 
 redis.call('HSET', KEYS[1], 'state', 'COMMITTED', 'clearing', tostring(clearing))
+redis.call('ZREM', KEYS[5], ARGV[2])
 return {1, surplus, 'COMMITTED', clearing}

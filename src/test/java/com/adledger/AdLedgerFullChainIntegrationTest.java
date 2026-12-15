@@ -117,9 +117,9 @@ class AdLedgerFullChainIntegrationTest {
 
         // Sync Redis snapshot for reversal test
         redisTemplate.opsForValue().set(RedisKeyHelper.balKey(adv.getId()), String.valueOf(8 * ONE_CNY));
-        redisTemplate.opsForValue().set(RedisKeyHelper.campSpentKey(today, camp.getId()), String.valueOf(5 * ONE_CNY));
+        redisTemplate.opsForValue().set(RedisKeyHelper.campSpentKey(today, adv.getId(), camp.getId()), String.valueOf(5 * ONE_CNY));
         redisTemplate.opsForValue().set(RedisKeyHelper.advSpentKey(today, adv.getId()), String.valueOf(5 * ONE_CNY));
-        redisTemplate.opsForValue().set(RedisKeyHelper.campStatusKey(camp.getId()), CampaignStatus.PAUSED_DAILY_BUDGET.name());
+        redisTemplate.opsForValue().set(RedisKeyHelper.campStatusKey(adv.getId(), camp.getId()), CampaignStatus.PAUSED_DAILY_BUDGET.name());
 
         // Same-day anti-fraud reversal: must restore 3 CNY to GRANT and 2 CNY to CASH, replenish daily budget, and wake campaign!
         AntiFraudRefundService.RefundOutcome ref = refundService.reverseFraudEvent(
@@ -151,7 +151,7 @@ class AdLedgerFullChainIntegrationTest {
         String lateEventId = "EVT-LATE-" + uid();
         // Simulate Redis having pre-deducted 2 CNY before Kafka message was delayed
         redisTemplate.opsForValue().decrement(RedisKeyHelper.balKey(adv.getId()), 2 * ONE_CNY);
-        redisTemplate.opsForValue().increment(RedisKeyHelper.campSpentKey(today, camp.getId()), 2 * ONE_CNY);
+        redisTemplate.opsForValue().increment(RedisKeyHelper.campSpentKey(today, adv.getId(), camp.getId()), 2 * ONE_CNY);
         redisTemplate.opsForValue().increment(RedisKeyHelper.advSpentKey(today, adv.getId()), 2 * ONE_CNY);
 
         // Anti-fraud cancellation arrives BEFORE billing event settles in MySQL

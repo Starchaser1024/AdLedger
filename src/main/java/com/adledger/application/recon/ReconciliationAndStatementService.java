@@ -1,9 +1,10 @@
 package com.adledger.application.recon;
 
-import com.adledger.application.billing.RealtimeBillingEngine;
 import com.adledger.application.metrics.AdLedgerMetrics;
+import com.adledger.domain.AccountType;
 import com.adledger.domain.entity.*;
 import com.adledger.infrastructure.mapper.*;
+import com.adledger.infrastructure.redis.CampaignStatusCache;
 import com.adledger.infrastructure.redis.RedisKeyHelper;
 import org.redisson.api.RLock;
 import org.redisson.api.RedissonClient;
@@ -33,9 +34,11 @@ public class ReconciliationAndStatementService {
             List<ReconDiff> diffs
     ) {}
 
-    private final RealtimeBillingEngine billingEngine;
+    private final CampaignStatusCache statusCache;
     private final AdvertiserMapper advertiserMapper;
     private final SubAccountMapper subAccountMapper;
+    private final SubAccountBucketMapper bucketMapper;
+    private final GrantLotMapper grantLotMapper;
     private final LedgerEntryMapper ledgerEntryMapper;
     private final AdCampaignMapper campaignMapper;
     private final BillingEventMapper billingEventMapper;
@@ -46,9 +49,11 @@ public class ReconciliationAndStatementService {
     private final ThreadPoolExecutor reconExecutor;
     private final AdLedgerMetrics metrics;
 
-    public ReconciliationAndStatementService(RealtimeBillingEngine billingEngine,
+    public ReconciliationAndStatementService(CampaignStatusCache statusCache,
                                              AdvertiserMapper advertiserMapper,
                                              SubAccountMapper subAccountMapper,
+                                             SubAccountBucketMapper bucketMapper,
+                                             GrantLotMapper grantLotMapper,
                                              LedgerEntryMapper ledgerEntryMapper,
                                              AdCampaignMapper campaignMapper,
                                              BillingEventMapper billingEventMapper,
@@ -58,9 +63,11 @@ public class ReconciliationAndStatementService {
                                              RedissonClient redissonClient,
                                              @Qualifier("reconExecutor") ThreadPoolExecutor reconExecutor,
                                              AdLedgerMetrics metrics) {
-        this.billingEngine = billingEngine;
+        this.statusCache = statusCache;
         this.advertiserMapper = advertiserMapper;
         this.subAccountMapper = subAccountMapper;
+        this.bucketMapper = bucketMapper;
+        this.grantLotMapper = grantLotMapper;
         this.ledgerEntryMapper = ledgerEntryMapper;
         this.campaignMapper = campaignMapper;
         this.billingEventMapper = billingEventMapper;
@@ -73,8 +80,12 @@ public class ReconciliationAndStatementService {
     }
 
     /**
-     * Three-way parallel reconciliation (BillingEvent facts vs MySQL SubAccount/LedgerEntry vs Redis Online Snapshots)
-     * guarded by Redisson distributed lock + custom JUC ThreadPoolExecutor parallel shard verification.
+     * Five-Way Financial Trial-Balance & Conservation Reconciliation (AdLedger v4.0):
+     * 1. SubAccount (CASH / GRANT / FROZEN) vs Immutable LedgerEntry Double-Entry Net Flow
+     * 2. Active GrantLot FEFO Remaining Balance Invariant vs GRANT SubAccount
+     * 3. Redis `{adv:<id>}:bal` vs MySQL (GRANT + CASH) Available Balance (auto-repaired via Lua delta calibration)
+     * 4. Redis `{adv:<id>}:camp:spent` AND `{adv:<id>}:adv:spent` vs MySQL Settled BillingEvent Sums (auto-repaired)
+     * 5. Global Platform Trial Balance: (Platform Master + 8 Striped Buckets) == Platform Journal Flow == Settled Billing Sum!
      */
     public ReconReport runThreeWayReconciliation(LocalDate bizDate, boolean autoRepair) {
         LocalDate targetDate = (bizDate != null) ? bizDate : LocalDate.now();
@@ -87,8 +98,8 @@ public class ReconciliationAndStatementService {
                 throw new IllegalStateException("Reconciliation already in progress for " + targetDate);
             }
 
-            // Step 1: Recall any idle/in-memory quota lease fragments back to Redis before comparing watermarks
-            billingEngine.recallAllLeases();
+            // Step 1: Broadcast cluster-wide lease recall across ALL gateway JVM nodes before comparing watermarks
+            statusCache.publishClusterRecallAllLeases();
 
             List<Advertiser> advertisers = advertiserMapper.findAllActive();
             List<CompletableFuture<List<ReconDiff>>> futures = new ArrayList<>(advertisers.size());
@@ -112,9 +123,12 @@ public class ReconciliationAndStatementService {
                 }
             }
 
+            // Step 2: Global Double-Entry Trial Balance (Platform Revenue & Platform Over-Delivery Compensation)
+            allDiffs.addAll(verifyGlobalPlatformTrialBalance(batchNo, targetDate));
+
             metrics.recordReconDiff(allDiffs.size());
 
-            // Step 2: Build/refresh T+1 daily clearing statements in chunked batches (250 rows/tx)
+            // Step 3: Build/refresh T+1 daily clearing statements in chunked batches (250 rows/tx)
             List<DailyStatement> statements = billingEventMapper.aggregateDailyStatements(targetDate);
             for (int i = 0; i < statements.size(); i += 250) {
                 List<DailyStatement> chunk = statements.subList(i, Math.min(i + 250, statements.size()));
@@ -142,7 +156,6 @@ public class ReconciliationAndStatementService {
         for (SubAccount sub : subs) {
             if ("CASH".equals(sub.getAccountType()) || "GRANT".equals(sub.getAccountType())) {
                 expectedTotalAvailable += sub.getAvailableMicros();
-                // Internal ledger journal audit: sum(CREDIT - DEBIT) must equal sub.availableMicros
                 long journalNet = ledgerEntryMapper.sumNetAvailableFlowBySubAccount(sub.getId());
                 if (journalNet != sub.getAvailableMicros()) {
                     ReconDiff d = buildDiff(batchNo, bizDate, adv.getId(), 0L, "LEDGER_BILLING_MISMATCH",
@@ -151,10 +164,29 @@ public class ReconciliationAndStatementService {
                     outboxAndReconMapper.insertReconDiff(d);
                     diffs.add(d);
                 }
+                if ("GRANT".equals(sub.getAccountType()) && grantLotMapper.countByAdvertiser(adv.getId()) > 0) {
+                    long activeLotSum = grantLotMapper.sumActiveRemainingByAdvertiser(adv.getId());
+                    if (activeLotSum > sub.getAvailableMicros()) {
+                        ReconDiff d = buildDiff(batchNo, bizDate, adv.getId(), 0L, "GRANT_LOT_OVERFLOW",
+                                sub.getAvailableMicros(), activeLotSum, "MANUAL_REVIEW",
+                                "Active grant_lot sum exceeds GRANT sub_account available balance");
+                        outboxAndReconMapper.insertReconDiff(d);
+                        diffs.add(d);
+                    }
+                }
+            } else if ("FROZEN".equals(sub.getAccountType())) {
+                long frozenJournalNet = ledgerEntryMapper.sumNetFrozenFlowBySubAccount(sub.getId());
+                if (frozenJournalNet != sub.getFrozenMicros()) {
+                    ReconDiff d = buildDiff(batchNo, bizDate, adv.getId(), 0L, "FROZEN_JOURNAL_MISMATCH",
+                            frozenJournalNet, sub.getFrozenMicros(), "MANUAL_REVIEW",
+                            "FROZEN balance diverges from withdrawal freeze/settle/unfreeze journal sum");
+                    outboxAndReconMapper.insertReconDiff(d);
+                    diffs.add(d);
+                }
             }
         }
 
-        // Cross-check 1: Redis online balance vs MySQL (GRANT + CASH) available balance
+        // Cross-check: Redis `{adv:<id>}:bal` vs MySQL (GRANT + CASH) available balance
         String balKey = RedisKeyHelper.balKey(adv.getId());
         long redisBal = parseRedisLong(redisTemplate.opsForValue().get(balKey));
         if (redisBal != expectedTotalAvailable) {
@@ -171,10 +203,12 @@ public class ReconciliationAndStatementService {
             diffs.add(d);
         }
 
-        // Cross-check 2: Redis campaign daily spend vs MySQL settled billing_event sum
+        // Cross-check: Redis `{adv:<id>}:camp:spent` AND `{adv:<id>}:adv:spent` vs MySQL settled billing_event sums
+        long dbAdvSpentSum = 0L;
         for (AdCampaign camp : campaignMapper.findByAdvertiserId(adv.getId())) {
             long dbCampSpent = billingEventMapper.sumSettledChargeByCampaignAndDate(camp.getId(), bizDate);
-            String campKey = RedisKeyHelper.campSpentKey(bizDate, camp.getId());
+            dbAdvSpentSum += dbCampSpent;
+            String campKey = RedisKeyHelper.campSpentKey(bizDate, adv.getId(), camp.getId());
             long redisCampSpent = parseRedisLong(redisTemplate.opsForValue().get(campKey));
             if (redisCampSpent != dbCampSpent) {
                 long delta = dbCampSpent - redisCampSpent;
@@ -191,6 +225,56 @@ public class ReconciliationAndStatementService {
             }
         }
 
+        String advSpentKey = RedisKeyHelper.advSpentKey(bizDate, adv.getId());
+        long redisAdvSpent = parseRedisLong(redisTemplate.opsForValue().get(advSpentKey));
+        if (redisAdvSpent != dbAdvSpentSum) {
+            long delta = dbAdvSpentSum - redisAdvSpent;
+            String status = "DETECTED";
+            if (autoRepair) {
+                redisTemplate.execute(calibrateSnapshotScript, List.of(advSpentKey), String.valueOf(delta));
+                status = "AUTO_REPAIRED";
+            }
+            ReconDiff d = buildDiff(batchNo, bizDate, adv.getId(), 0L, "REDIS_ADV_SPENT_DRIFT",
+                    dbAdvSpentSum, redisAdvSpent, status,
+                    "Calibrated Redis advertiser daily spend by delta=" + delta + " micros");
+            outboxAndReconMapper.insertReconDiff(d);
+            diffs.add(d);
+        }
+
+        return diffs;
+    }
+
+    private List<ReconDiff> verifyGlobalPlatformTrialBalance(String batchNo, LocalDate bizDate) {
+        List<ReconDiff> diffs = new ArrayList<>();
+        SubAccount masterRev = subAccountMapper.findByAdvertiserAndType(0L, AccountType.PLATFORM_REVENUE.name());
+        SubAccount masterComp = subAccountMapper.findByAdvertiserAndType(0L, AccountType.PLATFORM_COMPENSATION.name());
+
+        long totalRevBalance = (masterRev != null ? masterRev.getAvailableMicros() : 0L)
+                + bucketMapper.sumBucketAvailable(0L, AccountType.PLATFORM_REVENUE.name());
+        long totalCompBalance = (masterComp != null ? masterComp.getAvailableMicros() : 0L)
+                + bucketMapper.sumBucketAvailable(0L, AccountType.PLATFORM_COMPENSATION.name());
+
+        long revJournal = ledgerEntryMapper.sumNetPlatformFlowByType(AccountType.PLATFORM_REVENUE.name());
+        long settledCharges = billingEventMapper.sumAllSettledCharge();
+        if (totalRevBalance != revJournal || totalRevBalance != settledCharges) {
+            ReconDiff d = buildDiff(batchNo, bizDate, 0L, 0L, "PLATFORM_REVENUE_IMBALANCE",
+                    settledCharges, totalRevBalance, "MANUAL_REVIEW",
+                    "Platform revenue trial balance mismatch: sub+buckets=" + totalRevBalance
+                            + ", journal=" + revJournal + ", settledEvents=" + settledCharges);
+            outboxAndReconMapper.insertReconDiff(d);
+            diffs.add(d);
+        }
+
+        long compJournal = ledgerEntryMapper.sumNetPlatformFlowByType(AccountType.PLATFORM_COMPENSATION.name());
+        long totalCompEvents = billingEventMapper.sumAllPlatformComp();
+        if (totalCompBalance != compJournal || totalCompBalance != totalCompEvents) {
+            ReconDiff d = buildDiff(batchNo, bizDate, 0L, 0L, "PLATFORM_COMP_IMBALANCE",
+                    totalCompEvents, totalCompBalance, "MANUAL_REVIEW",
+                    "Platform compensation trial balance mismatch: sub+buckets=" + totalCompBalance
+                            + ", journal=" + compJournal + ", compEvents=" + totalCompEvents);
+            outboxAndReconMapper.insertReconDiff(d);
+            diffs.add(d);
+        }
         return diffs;
     }
 

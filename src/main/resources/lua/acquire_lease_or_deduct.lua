@@ -1,21 +1,23 @@
--- Upgrade v2.0: Quota lease acquisition with Distributed Lease Registry + Fencing Token (leaseEpoch)
--- KEYS[1]: ad:bal:{advId}
--- KEYS[2]: ad:adv:spent:{bizDate}:{advId}
--- KEYS[3]: ad:adv:cap:{advId}
--- KEYS[4]: ad:camp:spent:{bizDate}:{campId}
--- KEYS[5]: ad:camp:cap:{campId}
--- KEYS[6]: ad:camp:status:{campId}
--- KEYS[7]: ad:dedup:{bizDate}:{eventId}
--- KEYS[8]: ad:lease:hold:{bizDate}:{campId}   (HASH: nodeId -> "heldMicros:epoch")
--- KEYS[9]: ad:lease:exp:{bizDate}             (ZSET: "{advId}:{campId}:{nodeId}" -> expireEpochMs)
--- KEYS[10]: ad:lease:epoch:{bizDate}:{campId} (STRING: monotonic fencing token counter)
+-- AdLedger v4.0: Redis Cluster Single-Slot ({adv:<advId>}) Quota Lease & Tail Deduction
+-- KEYS[1]: ad:{adv:<advId>}:bal
+-- KEYS[2]: ad:{adv:<advId>}:adv:spent:<bizDate>
+-- KEYS[3]: ad:{adv:<advId>}:adv:cap
+-- KEYS[4]: ad:{adv:<advId>}:camp:spent:<bizDate>:<campId>
+-- KEYS[5]: ad:{adv:<advId>}:camp:cap:<campId>
+-- KEYS[6]: ad:{adv:<advId>}:camp:status:<campId>
+-- KEYS[7]: ad:{adv:<advId>}:dedup:<bizDate>:<eventId>
+-- KEYS[8]: ad:{adv:<advId>}:lease:hold:<bizDate>:<campId>   (HASH: nodeId -> "heldMicros:epoch")
+-- KEYS[9]: ad:{adv:<advId>}:lease:exp:<bizDate>             (ZSET: "<advId>:<campId>:<nodeId>" -> expireEpochMs)
+-- KEYS[10]: ad:{adv:<advId>}:lease:epoch:<bizDate>:<campId> (STRING: monotonic fencing token counter)
 -- ARGV[1]: costMicros
 -- ARGV[2]: sliceMicros (0 = force centralized single-event deduction)
 -- ARGV[3]: tailThresholdMicros
 -- ARGV[4]: dedupTtlSec
 -- ARGV[5]: nodeId
 -- ARGV[6]: expireAtEpochMs
--- ARGV[7]: currentLocalRemainingMicros (exact unconsumed lease still held in node memory on refill)
+-- ARGV[7]: currentLocalRemainingMicros
+-- ARGV[8]: advId
+-- ARGV[9]: campId
 
 if redis.call('EXISTS', KEYS[7]) == 1 then
     return {0, 0, 'DUPLICATE', 0}
@@ -33,6 +35,8 @@ local dedupTtl = tonumber(ARGV[4])
 local nodeId = ARGV[5]
 local expireAt = tonumber(ARGV[6])
 local curLocalRem = tonumber(ARGV[7] or '0')
+local advIdStr = ARGV[8]
+local campIdStr = ARGV[9]
 
 local bal = tonumber(redis.call('GET', KEYS[1]) or '0')
 local advSpent = tonumber(redis.call('GET', KEYS[2]) or '0')
@@ -67,12 +71,20 @@ if slice > cost and (remCamp - slice) >= tailThreshold and minRem >= slice then
     local extraLease = slice - cost
     local epoch = redis.call('INCR', KEYS[10])
 
-    -- Exact unconsumed quota held by nodeId after this refill = curLocalRem + extraLease
-    local newHeld = curLocalRem + extraLease
+    -- Exact Algebraic Conservation Invariant:
+    -- Every `-slice` deducted from Redis adds `+slice` to `prevHeld` in `leaseHoldKey` (preserving any in-flight clicks
+    -- from prior slices still travelling through Kafka waiting for `claim_lease_settlement.lua`)!
+    local prevVal = redis.call('HGET', KEYS[8], nodeId)
+    local prevHeld = 0
+    if prevVal then
+        local sep = string.find(prevVal, ':')
+        if sep then
+            prevHeld = tonumber(string.sub(prevVal, 1, sep - 1)) or 0
+        end
+    end
+    local newHeld = prevHeld + slice
     redis.call('HSET', KEYS[8], nodeId, tostring(newHeld) .. ':' .. tostring(epoch))
 
-    local advIdStr = string.sub(KEYS[1], 8) -- strip "ad:bal:"
-    local campIdStr = string.sub(KEYS[5], 13) -- strip "ad:camp:cap:"
     local member = advIdStr .. ':' .. campIdStr .. ':' .. nodeId
     redis.call('ZADD', KEYS[9], expireAt, member)
 

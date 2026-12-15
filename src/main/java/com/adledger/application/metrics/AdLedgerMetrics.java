@@ -1,6 +1,7 @@
 package com.adledger.application.metrics;
 
 import io.micrometer.core.instrument.Counter;
+import io.micrometer.core.instrument.Gauge;
 import io.micrometer.core.instrument.MeterRegistry;
 import org.springframework.stereotype.Component;
 
@@ -48,6 +49,16 @@ public class AdLedgerMetrics {
         this.deadLeaseReapedCounter = Counter.builder("adledger_lease_reaped_micros_total").register(registry);
         this.fencedDropsCounter = Counter.builder("adledger_fenced_splitbrain_drops_total").register(registry);
         this.dltCounter = Counter.builder("adledger_kafka_dlt_isolated_total").register(registry);
+
+        // Register zero-allocation LongAdder gauges for Prometheus & Grafana live dashboard panels
+        Gauge.builder("adledger_lease_local_hits_gauge", leaseHitCount, LongAdder::sum).register(registry);
+        Gauge.builder("adledger_lease_acquires_gauge", leaseAcquireCount, LongAdder::sum).register(registry);
+        Gauge.builder("adledger_central_lua_hits_gauge", centralLuaHitCount, LongAdder::sum).register(registry);
+        Gauge.builder("adledger_emergency_fallbacks_gauge", emergencyFallbackCount, LongAdder::sum).register(registry);
+        Gauge.builder("adledger_kafka_outbox_fallbacks_gauge", kafkaOutboxFallbacks, LongAdder::sum).register(registry);
+        Gauge.builder("adledger_rtb_second_price_saved_micros_gauge", rtbSecondPriceSavedMicros, LongAdder::sum).register(registry);
+        Gauge.builder("adledger_microbatch_flushes_gauge", microBatchFlushes, LongAdder::sum).register(registry);
+        Gauge.builder("adledger_microbatch_events_gauge", microBatchEvents, LongAdder::sum).register(registry);
     }
 
     public void recordBillingRequest(String mode, String outcome) {
@@ -154,10 +165,14 @@ public class AdLedgerMetrics {
         m.put("rtbSecondPriceSavedMicros", rtbSecondPriceSavedMicros.sum());
         m.put("dbTxFlushes", flushes);
         m.put("settledEvents", events);
+        m.put("microBatchFlushes", flushes);
+        m.put("microBatchEvents", events);
         m.put("microBatchCompressionRatio", compressionRatio);
-        m.put("totalAdvertiserChargedMicros", charged);
-        m.put("totalPlatformOverdeliveryCompMicros", comp);
+        m.put("totalChargedMicros", charged);
+        m.put("totalOverdeliveryCompMicros", comp);
         m.put("overdeliveryRatePct", overdeliveryRatePct);
+        m.put("totalRefunds", totalRefundCount.sum());
+        m.put("totalReconDiffs", totalReconDiffCount.sum());
         return m;
     }
 }

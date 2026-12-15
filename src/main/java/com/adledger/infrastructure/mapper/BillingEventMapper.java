@@ -25,6 +25,15 @@ public interface BillingEventMapper {
     @Update("UPDATE billing_event SET status = 'REFUNDED', cancel_reason = #{reason} WHERE event_id = #{eventId} AND status = 'SETTLED'")
     int markRefunded(@Param("eventId") String eventId, @Param("reason") String reason);
 
+    /**
+     * Atomic CAS marker ensuring a late Kafka billing event hitting an out-of-order CANCELLED_TOMBSTONE
+     * rolls back pre-deducted Redis quota AT MOST ONCE even under Kafka redelivery or consumer crash.
+     */
+    @Update("UPDATE billing_event SET cancel_reason = CONCAT(COALESCE(cancel_reason, 'OUT_OF_ORDER_FRAUD'), ' [REDIS_ROLLED_BACK]') " +
+            "WHERE event_id = #{eventId} AND status = 'CANCELLED_TOMBSTONE' " +
+            "AND (cancel_reason IS NULL OR cancel_reason NOT LIKE '%[REDIS_ROLLED_BACK]')")
+    int markTombstoneRedisRolledBack(@Param("eventId") String eventId);
+
     @Select("SELECT COALESCE(SUM(advertiser_charged_micros), 0) FROM billing_event " +
             "WHERE campaign_id = #{campaignId} AND biz_date = #{bizDate} AND status = 'SETTLED'")
     long sumSettledChargeByCampaignAndDate(@Param("campaignId") Long campaignId, @Param("bizDate") LocalDate bizDate);
@@ -32,6 +41,12 @@ public interface BillingEventMapper {
     @Select("SELECT COALESCE(SUM(advertiser_charged_micros), 0) FROM billing_event " +
             "WHERE advertiser_id = #{advertiserId} AND biz_date = #{bizDate} AND status = 'SETTLED'")
     long sumSettledChargeByAdvertiserAndDate(@Param("advertiserId") Long advertiserId, @Param("bizDate") LocalDate bizDate);
+
+    @Select("SELECT COALESCE(SUM(advertiser_charged_micros), 0) FROM billing_event WHERE status = 'SETTLED'")
+    long sumAllSettledCharge();
+
+    @Select("SELECT COALESCE(SUM(platform_comp_micros), 0) FROM billing_event WHERE status IN ('SETTLED', 'REFUNDED')")
+    long sumAllPlatformComp();
 
     record IdSpentAgg(Long id, LocalDate bizDate, Long totalCharged) {}
 

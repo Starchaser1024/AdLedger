@@ -31,6 +31,11 @@ public interface SubAccountMapper {
             "ORDER BY advertiser_id ASC, id ASC FOR UPDATE</script>")
     List<SubAccount> lockMultiAdvertisersAndPlatformOrdered(@Param("advIds") List<Long> advIds);
 
+    @Select("<script>SELECT * FROM sub_account FORCE INDEX (idx_adv_pk) WHERE advertiser_id IN " +
+            "<foreach collection='advIds' item='id' open='(' separator=',' close=')'>#{id}</foreach> " +
+            "ORDER BY advertiser_id ASC, id ASC FOR UPDATE</script>")
+    List<SubAccount> lockMultiAdvertisersOrderedOnly(@Param("advIds") List<Long> advIds);
+
     @Select("SELECT * FROM sub_account FORCE INDEX (idx_adv_pk) WHERE advertiser_id = #{advertiserId} ORDER BY id ASC FOR UPDATE")
     List<SubAccount> lockAdvertiserOrdered(@Param("advertiserId") Long advertiserId);
 

@@ -7,10 +7,13 @@ import com.adledger.domain.CampaignStatus;
 import com.adledger.domain.LedgerDirection;
 import com.adledger.domain.entity.AdCampaign;
 import com.adledger.domain.entity.GrantLot;
+import com.adledger.domain.entity.LedgerEntry;
+import com.adledger.domain.entity.OutboxEvent;
 import com.adledger.domain.entity.SubAccount;
 import com.adledger.infrastructure.mapper.AdCampaignMapper;
 import com.adledger.infrastructure.mapper.GrantLotMapper;
 import com.adledger.infrastructure.mapper.LedgerEntryMapper;
+import com.adledger.infrastructure.mapper.OutboxAndReconMapper;
 import com.adledger.infrastructure.mapper.SubAccountMapper;
 import com.adledger.infrastructure.redis.CampaignStatusCache;
 import com.adledger.infrastructure.redis.RedisKeyHelper;
@@ -23,14 +26,17 @@ import org.springframework.transaction.support.TransactionTemplate;
 
 import java.time.LocalDateTime;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.TimeUnit;
 
 /**
- * Multi-Lot Expiring Grant Voucher Ledger:
- * 1. Issues grant lots with distinct expiration timestamps (e.g., 7-day newcomer grant vs 90-day quarterly rebate)
+ * Multi-Lot Expiring Grant Voucher Ledger (Unified with Mainline Settlement & Reversal in v4.0):
+ * 1. Atomically issues grant lots inside a SINGLE DB transaction (sub_account + ledger_entry + grant_lot + outbox_event)
  * 2. Consumes grant funds in strict FEFO (First-Expire-First-Out) order across multiple lots
- * 3. Sweeps and writes off overdue grant lots under Redisson distributed lock, syncing both MySQL GRANT sub-account & Redis online balance
+ * 3. Formats/parses exact lot-allocation slices ("lotNo:micros,...") for mainline billing_event & 1:1 proportional anti-fraud reversal
+ * 4. Sweeps and writes off overdue grant lots under Redisson distributed lock with CAS campaign pause protection
  */
 @Service
 public class GrantLotFefoService {
@@ -45,6 +51,7 @@ public class GrantLotFefoService {
     private final SubAccountMapper subAccountMapper;
     private final LedgerEntryMapper ledgerEntryMapper;
     private final AdCampaignMapper campaignMapper;
+    private final OutboxAndReconMapper outboxMapper;
     private final StringRedisTemplate redisTemplate;
     private final CampaignStatusCache statusCache;
     private final RedissonClient redissonClient;
@@ -55,6 +62,7 @@ public class GrantLotFefoService {
                                SubAccountMapper subAccountMapper,
                                LedgerEntryMapper ledgerEntryMapper,
                                AdCampaignMapper campaignMapper,
+                               OutboxAndReconMapper outboxMapper,
                                StringRedisTemplate redisTemplate,
                                CampaignStatusCache statusCache,
                                RedissonClient redissonClient) {
@@ -64,40 +72,79 @@ public class GrantLotFefoService {
         this.subAccountMapper = subAccountMapper;
         this.ledgerEntryMapper = ledgerEntryMapper;
         this.campaignMapper = campaignMapper;
+        this.outboxMapper = outboxMapper;
         this.redisTemplate = redisTemplate;
         this.statusCache = statusCache;
         this.redissonClient = redissonClient;
     }
 
+    /**
+     * Single-Transaction Atomic Grant-Lot Issuance:
+     * Eliminates split-transaction divergence between sub_account(GRANT) and grant_lot!
+     */
     public boolean issueExpiringGrantLot(long advertiserId, String lotNo, long amountMicros,
                                          LocalDateTime expireAt, String remark) {
-        if (grantLotMapper.findByLotNo(lotNo) != null) {
+        if (amountMicros <= 0) {
+            throw new IllegalArgumentException("amountMicros must be positive");
+        }
+        String entryNo = BizType.GRANT_ISSUE.name() + ":" + lotNo;
+        if (grantLotMapper.findByLotNo(lotNo) != null || ledgerEntryMapper.findByEntryNo(entryNo) != null) {
             return false;
         }
+
+        Boolean issued = Boolean.FALSE;
         try {
-            boolean funded = accountLedgerService.fundAccount(advertiserId, AccountType.GRANT, lotNo, amountMicros, remark);
-            if (!funded) {
-                return false;
-            }
-            GrantLot lot = new GrantLot();
-            lot.setLotNo(lotNo);
-            lot.setAdvertiserId(advertiserId);
-            lot.setTotalMicros(amountMicros);
-            lot.setRemainingMicros(amountMicros);
-            lot.setExpireAt(expireAt);
-            lot.setStatus("ACTIVE");
-            grantLotMapper.insert(lot);
-            return true;
+            issued = txTemplate.execute(status -> {
+                if (grantLotMapper.findByLotNo(lotNo) != null || ledgerEntryMapper.findByEntryNo(entryNo) != null) {
+                    return false;
+                }
+                List<SubAccount> locked = subAccountMapper.lockAdvertiserOrdered(advertiserId);
+                SubAccount grantSub = AccountLedgerService.findSub(locked, AccountType.GRANT);
+
+                long before = grantSub.getAvailableMicros();
+                long after = before + amountMicros;
+                long nextSeq = grantSub.getLastSeqNo() + 1;
+                subAccountMapper.updateBalancesAndSeq(grantSub.getId(), after, grantSub.getFrozenMicros(), nextSeq);
+
+                LedgerEntry entry = AccountLedgerService.buildEntry(
+                        entryNo, advertiserId, grantSub, BizType.GRANT_ISSUE,
+                        lotNo, LedgerDirection.CREDIT, amountMicros, before, after, nextSeq,
+                        remark != null ? remark : ("Expiring grant lot " + lotNo)
+                );
+                ledgerEntryMapper.insert(entry);
+
+                GrantLot lot = new GrantLot();
+                lot.setLotNo(lotNo);
+                lot.setAdvertiserId(advertiserId);
+                lot.setTotalMicros(amountMicros);
+                lot.setRemainingMicros(amountMicros);
+                lot.setExpireAt(expireAt);
+                lot.setStatus("ACTIVE");
+                grantLotMapper.insert(lot);
+
+                OutboxEvent outbox = new OutboxEvent();
+                outbox.setEventKey(entryNo);
+                outbox.setTopic("ad-account-events");
+                outbox.setShardingKey(String.valueOf(advertiserId));
+                outbox.setPayload("{\"type\":\"GRANT_LOT_ISSUE\",\"advertiserId\":" + advertiserId
+                        + ",\"lotNo\":\"" + lotNo + "\",\"amountMicros\":" + amountMicros + "}");
+                outbox.setStatus("SENT");
+                outbox.setRetryCount(0);
+                outboxMapper.insertOutbox(outbox);
+                return true;
+            });
         } catch (DuplicateKeyException dup) {
             return false;
         }
+
+        if (Boolean.TRUE.equals(issued)) {
+            redisTemplate.opsForValue().increment(RedisKeyHelper.balKey(advertiserId), amountMicros);
+            accountLedgerService.wakeBalancePausedCampaignsCas(advertiserId);
+            return true;
+        }
+        return false;
     }
 
-    /**
-     * FEFO (First-Expire-First-Out) multi-lot deduction:
-     * Automatically splits requestedGrantMicros across active non-expired lots ordered by expire_at ASC, id ASC,
-     * and atomically debits the master GRANT sub-account & Redis online balance.
-     */
     public FefoConsumeResult consumeGrantFefo(long advertiserId, String refId,
                                               long requestedGrantMicros, LocalDateTime asOfTime) {
         LocalDateTime now = (asOfTime != null) ? asOfTime : LocalDateTime.now();
@@ -147,10 +194,58 @@ public class GrantLotFefoService {
     }
 
     /**
-     * Automated Overdue Grant Lot Write-Off Batch Job (guarded by Redisson RLock):
-     * Expires overdue remaining grant funds, writes immutable GRANT_EXPIRE ledger entries,
-     * and decrements Redis online balance (pausing campaigns if total advertiser balance drops to 0).
+     * In-transaction FEFO lot allocation helper shared with mainline AccountLedgerService:
+     * Mutates in-memory GrantLot objects (ordered by expire_at ASC, id ASC) and returns serialized "lotNo:micros,..." slice descriptor.
      */
+    public static String allocateFromLockedLotsInMemory(List<GrantLot> activeLots,
+                                                        long grantToConsume,
+                                                        Map<Long, GrantLot> dirtyLotsOut) {
+        if (activeLots == null || activeLots.isEmpty() || grantToConsume <= 0) {
+            return null;
+        }
+        long rem = grantToConsume;
+        StringBuilder sb = new StringBuilder(48);
+        for (GrantLot lot : activeLots) {
+            if (rem <= 0) {
+                break;
+            }
+            if (lot.getRemainingMicros() <= 0 || !"ACTIVE".equals(lot.getStatus())) {
+                continue;
+            }
+            long take = Math.min(lot.getRemainingMicros(), rem);
+            long after = lot.getRemainingMicros() - take;
+            lot.setRemainingMicros(after);
+            if (after == 0L) {
+                lot.setStatus("DEPLETED");
+            }
+            dirtyLotsOut.put(lot.getId(), lot);
+            if (!sb.isEmpty()) {
+                sb.append(',');
+            }
+            sb.append(lot.getLotNo()).append(':').append(take);
+            rem -= take;
+        }
+        return sb.isEmpty() ? null : sb.toString();
+    }
+
+    public static Map<String, Long> parseLotSlices(String serialized) {
+        Map<String, Long> map = new LinkedHashMap<>();
+        if (serialized == null || serialized.isBlank()) {
+            return map;
+        }
+        for (String token : serialized.split(",")) {
+            int idx = token.lastIndexOf(':');
+            if (idx > 0) {
+                String lotNo = token.substring(0, idx).trim();
+                long micros = Long.parseLong(token.substring(idx + 1).trim());
+                if (!lotNo.isEmpty() && micros > 0) {
+                    map.merge(lotNo, micros, Long::sum);
+                }
+            }
+        }
+        return map;
+    }
+
     public ExpirySweepResult expireOverdueGrantLots(LocalDateTime asOfTime) {
         LocalDateTime cutoff = (asOfTime != null) ? asOfTime : LocalDateTime.now();
         RLock lock = redissonClient.getLock("ad:lock:grant-expire");
@@ -200,9 +295,13 @@ public class GrantLotFefoService {
                     redisTemplate.opsForValue().decrement(RedisKeyHelper.balKey(advId), advAndAmount[1]);
                     if (advAndAmount[2] <= 0) {
                         for (AdCampaign camp : campaignMapper.findByAdvertiserId(advId)) {
-                            if (CampaignStatus.ACTIVE.name().equals(camp.getStatus())) {
-                                campaignMapper.updateStatus(camp.getId(), CampaignStatus.PAUSED_INSUFFICIENT_BALANCE.name());
-                                redisTemplate.opsForValue().set(RedisKeyHelper.campStatusKey(camp.getId()), CampaignStatus.PAUSED_INSUFFICIENT_BALANCE.name());
+                            int transitioned = campaignMapper.transitionStatusCas(
+                                    camp.getId(), CampaignStatus.ACTIVE.name(), CampaignStatus.PAUSED_INSUFFICIENT_BALANCE.name());
+                            if (transitioned > 0) {
+                                redisTemplate.opsForValue().set(
+                                        RedisKeyHelper.campStatusKey(advId, camp.getId()),
+                                        CampaignStatus.PAUSED_INSUFFICIENT_BALANCE.name()
+                                );
                                 statusCache.publishInvalidate(camp.getId());
                             }
                         }

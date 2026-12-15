@@ -7,11 +7,11 @@
         INSERT INTO billing_event (
             event_id, advertiser_id, campaign_id, biz_date, event_type,
             raw_cost_micros, advertiser_charged_micros, grant_deducted_micros,
-            cash_deducted_micros, platform_comp_micros, status, cancel_reason
+            cash_deducted_micros, platform_comp_micros, status, cancel_reason, grant_lot_slices, deduct_token
         ) VALUES (
             #{eventId}, #{advertiserId}, #{campaignId}, #{bizDate}, #{eventType},
             #{rawCostMicros}, #{advertiserChargedMicros}, #{grantDeductedMicros},
-            #{cashDeductedMicros}, #{platformCompMicros}, #{status}, #{cancelReason}
+            #{cashDeductedMicros}, #{platformCompMicros}, #{status}, #{cancelReason}, #{grantLotSlices}, #{deductToken}
         )
     </insert>
 
@@ -19,13 +19,13 @@
         INSERT INTO billing_event (
             event_id, advertiser_id, campaign_id, biz_date, event_type,
             raw_cost_micros, advertiser_charged_micros, grant_deducted_micros,
-            cash_deducted_micros, platform_comp_micros, status, cancel_reason
+            cash_deducted_micros, platform_comp_micros, status, cancel_reason, grant_lot_slices, deduct_token
         ) VALUES
         <foreach collection="events" item="ev" separator=",">
             (
                 #{ev.eventId}, #{ev.advertiserId}, #{ev.campaignId}, #{ev.bizDate}, #{ev.eventType},
                 #{ev.rawCostMicros}, #{ev.advertiserChargedMicros}, #{ev.grantDeductedMicros},
-                #{ev.cashDeductedMicros}, #{ev.platformCompMicros}, #{ev.status}, #{ev.cancelReason}
+                #{ev.cashDeductedMicros}, #{ev.platformCompMicros}, #{ev.status}, #{ev.cancelReason}, #{ev.grantLotSlices}, #{ev.deductToken}
             )
         </foreach>
     </insert>

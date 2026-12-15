@@ -9,8 +9,10 @@ import com.adledger.application.metrics.AdLedgerMetrics;
 import com.adledger.application.recon.ReconciliationAndStatementService;
 import com.adledger.application.refund.AntiFraudRefundService;
 import com.adledger.application.rtb.RtbTwoPhaseReservationService;
+import com.adledger.application.sharding.GeneticSnowflakeIdGenerator;
 import com.adledger.domain.AccountType;
 import com.adledger.domain.BillingMode;
+import com.adledger.domain.CampaignStatus;
 import com.adledger.domain.entity.AdCampaign;
 import com.adledger.domain.entity.Advertiser;
 import com.adledger.domain.entity.DailyStatement;
@@ -42,12 +44,13 @@ public class AdLedgerController {
     public record CreateCampaignReq(@Min(1) long advertiserId, @NotBlank String name, @NotBlank String bidType,
                                     @Min(1) long bidPriceMicros, @Min(1) long dailyBudgetMicros, boolean activate) {}
     public record AdjustBudgetReq(@Min(1) long newDailyBudgetMicros, boolean rejectBelowSpent) {}
+    public record UpdateCampaignStatusReq(@NotNull CampaignStatus status) {}
     public record BillingEventReq(@NotBlank String eventId, @Min(1) long campaignId, @NotBlank String eventType,
                                   Long costMicros, LocalDate bizDate, BillingMode mode) {}
     public record AntiFraudReverseReq(@NotBlank String eventId, long advertiserId, long campaignId,
                                       LocalDate eventBizDate, @NotBlank String reason, LocalDate judgeDate) {}
     public record RtbReserveReq(@NotBlank String reservationId, @Min(1) long campaignId,
-                                @Min(1) long maxBidMicros, Long ttlMs, LocalDate bizDate) {}
+                                @Min(1) long maxBidMicros, Long ttlMs, LocalDate bizDate, Boolean disableLocalWheelForCrashTest) {}
     public record RtbCommitReq(@NotBlank String reservationId, @Min(1) long campaignId,
                                @Min(1) long clearingPriceMicros, String eventType, LocalDate bizDate) {}
     public record RtbCancelReq(@NotBlank String reservationId, @Min(1) long advertiserId,
@@ -63,6 +66,7 @@ public class AdLedgerController {
     private final ReconciliationAndStatementService reconService;
     private final HotAccountBucketService bucketService;
     private final GrantLotFefoService grantLotService;
+    private final GeneticSnowflakeIdGenerator snowflakeIdGenerator;
     private final SubAccountMapper subAccountMapper;
     private final StringRedisTemplate redisTemplate;
     private final AdLedgerMetrics metrics;
@@ -75,6 +79,7 @@ public class AdLedgerController {
                               ReconciliationAndStatementService reconService,
                               HotAccountBucketService bucketService,
                               GrantLotFefoService grantLotService,
+                              GeneticSnowflakeIdGenerator snowflakeIdGenerator,
                               SubAccountMapper subAccountMapper,
                               StringRedisTemplate redisTemplate,
                               AdLedgerMetrics metrics) {
@@ -86,9 +91,19 @@ public class AdLedgerController {
         this.reconService = reconService;
         this.bucketService = bucketService;
         this.grantLotService = grantLotService;
+        this.snowflakeIdGenerator = snowflakeIdGenerator;
         this.subAccountMapper = subAccountMapper;
         this.redisTemplate = redisTemplate;
         this.metrics = metrics;
+    }
+
+    @GetMapping("/cluster/info")
+    public Map<String, Object> getClusterNodeInfo() {
+        return Map.of(
+                "nodeId", billingEngine.getNodeId(),
+                "snowflakeWorkerId", snowflakeIdGenerator.getWorkerId(),
+                "pid", ProcessHandle.current().pid()
+        );
     }
 
     @PostMapping("/advertisers")
@@ -166,8 +181,13 @@ public class AdLedgerController {
 
     @PatchMapping("/campaigns/{id}/budget")
     public AdCampaign adjustCampaignBudget(@PathVariable long id, @Valid @RequestBody AdjustBudgetReq req) {
-        billingEngine.recallCampaignLease(id);
         return campaignService.adjustDailyBudget(id, req.newDailyBudgetMicros(), req.rejectBelowSpent());
+    }
+
+    @PatchMapping("/campaigns/{id}/status")
+    public Map<String, Object> updateCampaignStatus(@PathVariable long id, @Valid @RequestBody UpdateCampaignStatusReq req) {
+        campaignService.updateCampaignStatus(id, req.status());
+        return Map.of("campaignId", id, "status", req.status().name());
     }
 
     @PostMapping("/campaigns/day-cut")
@@ -186,6 +206,11 @@ public class AdLedgerController {
 
     @PostMapping("/billing/rtb/reserve")
     public RtbTwoPhaseReservationService.ReserveResult reserveRtb(@Valid @RequestBody RtbReserveReq req) {
+        if (Boolean.TRUE.equals(req.disableLocalWheelForCrashTest())) {
+            long ttl = req.ttlMs() != null ? req.ttlMs() : 2000L;
+            return rtbService.reserveWithoutLocalWheelForCrashTest(
+                    req.reservationId(), req.campaignId(), req.maxBidMicros(), ttl, req.bizDate());
+        }
         return rtbService.reserve(req.reservationId(), req.campaignId(), req.maxBidMicros(), req.ttlMs(), req.bizDate());
     }
 

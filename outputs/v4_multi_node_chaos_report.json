@@ -1,0 +1,48 @@
+{
+  "clusterTopology": {
+    "nodeA": {
+      "snowflakeWorkerId": 1,
+      "nodeId": "node-A"
+    },
+    "nodeB": {
+      "snowflakeWorkerId": 0,
+      "nodeId": "node-B"
+    },
+    "distinctSnowflakeWorkerIds": true
+  },
+  "faultsInjected": [
+    "SIGSTOP (4.2s full JVM freeze > 2.2s lease TTL) + SIGCONT split-brain wakeup on Node-B",
+    "SIGKILL (kill -9 hard crash) on Node-B with 5 in-memory RTB HashedWheelTimer reservations & 4 Kafka partitions"
+  ],
+  "trafficAndFailover": {
+    "totalRequests": 12000,
+    "accepted": 4800,
+    "rejectedBudget": 7200,
+    "failoverSaves": 144,
+    "hardErrors": 0,
+    "qps": 950.83,
+    "p50Ms": 14.738,
+    "p95Ms": 62.107,
+    "p99Ms": 905.953
+  },
+  "survivorNodeAMetrics": {
+    "deadLeaseReapedMicros": 44800000,
+    "fencedSplitBrainDrops": 100,
+    "microBatchCompressionRatio": 11.44927536231884
+  },
+  "rtbCrashRecovery": {
+    "orphanedReservationsOnKilledNodeB": 5,
+    "frozenMicrosDuringNodeBAlive": 40000000,
+    "reclaimedBalanceAfterNodeBDeathMicros": 50000000,
+    "zeroLeakVerified": true
+  },
+  "financialInvariants": {
+    "maxAllowedClusterBudgetMicros": 960200000,
+    "finalSettledEvents": 4741,
+    "finalAdvertiserChargedMicros": 948200000,
+    "finalPlatformOverdeliveryCompMicros": 0,
+    "overdeliveryRatePct": 0.0,
+    "fiveWayReconAdvertisersChecked": 18,
+    "fiveWayReconDiscrepanciesFound": 0
+  }
+}

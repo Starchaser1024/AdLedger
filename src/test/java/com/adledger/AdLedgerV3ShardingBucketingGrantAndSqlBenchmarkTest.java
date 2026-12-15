@@ -230,7 +230,7 @@ class AdLedgerV3ShardingBucketingGrantAndSqlBenchmarkTest {
         // Advance time by +100 days -> LOT-90D (100 CNY) also expires -> total balance hits 0 -> campaign auto-pauses!
         grantLotService.expireOverdueGrantLots(baseNow.plusDays(100));
         assertThat(getRedisBal(adv.getId())).isZero();
-        assertThat(redisTemplate.opsForValue().get(RedisKeyHelper.campStatusKey(camp.getId())))
+        assertThat(redisTemplate.opsForValue().get(RedisKeyHelper.campStatusKey(adv.getId(), camp.getId())))
                 .isEqualTo("PAUSED_INSUFFICIENT_BALANCE");
     }
 

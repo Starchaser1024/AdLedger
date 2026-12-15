@@ -388,10 +388,21 @@ public class Scale10MDeepPaginationAndShardingBench {
 
     private static void cleanTables() throws Exception {
         try (Connection conn = openConn(); Statement st = conn.createStatement()) {
-            st.execute("TRUNCATE TABLE ledger_entry");
+            st.execute("SET FOREIGN_KEY_CHECKS=0");
+            for (String tbl : new String[]{
+                    "advertiser", "sub_account", "sub_account_bucket", "grant_lot",
+                    "ad_campaign", "billing_event", "ledger_entry",
+                    "outbox_event", "daily_statement", "recon_diff"
+            }) {
+                st.execute("TRUNCATE TABLE " + tbl);
+            }
             for (int s = 0; s < 4; s++) {
                 st.execute("TRUNCATE TABLE ledger_entry_" + s);
+                st.execute("TRUNCATE TABLE billing_event_" + s);
             }
+            st.execute("INSERT IGNORE INTO sub_account (advertiser_id, account_type, available_micros, frozen_micros, last_seq_no, version) " +
+                    "VALUES (0, 'PLATFORM_REVENUE', 0, 0, 0, 0), (0, 'PLATFORM_COMPENSATION', 0, 0, 0, 0)");
+            st.execute("SET FOREIGN_KEY_CHECKS=1");
         }
     }
 

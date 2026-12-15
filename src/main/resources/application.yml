@@ -39,10 +39,13 @@ spring:
     producer:
       key-serializer: org.apache.kafka.common.serialization.StringSerializer
       value-serializer: org.apache.kafka.common.serialization.StringSerializer
-      acks: "1"
-      retries: 3
+      acks: all
+      retries: 5
       batch-size: 65536
       linger-ms: 5
+      properties:
+        enable.idempotence: true
+        max.in.flight.requests.per.connection: 5
     consumer:
       group-id: ad-ledger-billing-group
       key-deserializer: org.apache.kafka.common.serialization.StringDeserializer
@@ -75,6 +78,8 @@ adledger:
     lease-ttl-ms: 8000
     # RTB two-phase reservation HashedWheelTimer timeout
     rtb-reservation-ttl-ms: 60000
+    # L2 Redis durable RTB crash reaper grace window after TTL
+    rtb-reaper-grace-ms: 300
     # Max single click/impression bid ratio vs slice to allow local lease
     max-bid-to-slice-ratio: 0.50
     # Sentinel QPS limit on real-time billing endpoint
@@ -85,3 +90,11 @@ adledger:
     billing-topic: ad-billing-events
     billing-single-topic: ad-billing-single-events
     billing-dlt-topic: ad-billing-events.DLT
+    partitions: 8
+  cluster:
+    worker-id: -1
+    node-id: ""
+  sharding:
+    dual-db-enabled: true
+    ds1-database: ad_ledger_ds1
+    ds-pool-max-size: 16

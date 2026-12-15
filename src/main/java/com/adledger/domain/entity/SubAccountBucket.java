@@ -8,6 +8,7 @@ public class SubAccountBucket {
     private String accountType;
     private Integer bucketIdx;
     private Long availableMicros;
+    private Long lastSeqNo;
     private Long version;
     private LocalDateTime createdAt;
     private LocalDateTime updatedAt;
@@ -22,6 +23,8 @@ public class SubAccountBucket {
     public void setBucketIdx(Integer bucketIdx) { this.bucketIdx = bucketIdx; }
     public Long getAvailableMicros() { return availableMicros; }
     public void setAvailableMicros(Long availableMicros) { this.availableMicros = availableMicros; }
+    public Long getLastSeqNo() { return lastSeqNo != null ? lastSeqNo : 0L; }
+    public void setLastSeqNo(Long lastSeqNo) { this.lastSeqNo = lastSeqNo; }
     public Long getVersion() { return version; }
     public void setVersion(Long version) { this.version = version; }
     public LocalDateTime getCreatedAt() { return createdAt; }

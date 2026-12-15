@@ -29,6 +29,15 @@ public interface AdCampaignMapper {
     @Update("UPDATE ad_campaign SET status = #{status}, version = version + 1 WHERE id = #{id}")
     int updateStatus(@Param("id") Long id, @Param("status") String status);
 
+    /**
+     * Strict CAS state-machine transition: guarantees background auto-wakeup (recharge / refund / day-cut / lease-reap)
+     * NEVER overwrites PAUSED_MANUAL or DRAFT campaigns!
+     */
+    @Update("UPDATE ad_campaign SET status = #{newStatus}, version = version + 1 WHERE id = #{id} AND status = #{expectedStatus}")
+    int transitionStatusCas(@Param("id") Long id,
+                            @Param("expectedStatus") String expectedStatus,
+                            @Param("newStatus") String newStatus);
+
     @Update("UPDATE ad_campaign SET daily_budget_micros = #{dailyBudgetMicros}, status = #{status}, version = version + 1 WHERE id = #{id}")
     int updateDailyBudgetAndStatus(@Param("id") Long id,
                                    @Param("dailyBudgetMicros") Long dailyBudgetMicros,

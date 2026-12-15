@@ -70,25 +70,32 @@ public class CampaignBudgetService {
 
         Objects.requireNonNull(created);
         LocalDate today = LocalDate.now();
-        redisTemplate.opsForValue().set(RedisKeyHelper.campCapKey(created.getId()), String.valueOf(dailyBudgetMicros));
-        redisTemplate.opsForValue().setIfAbsent(RedisKeyHelper.campSpentKey(today, created.getId()), "0");
-        redisTemplate.opsForValue().set(RedisKeyHelper.campStatusKey(created.getId()), initStatus);
+        redisTemplate.opsForValue().set(RedisKeyHelper.campCapKey(advertiserId, created.getId()), String.valueOf(dailyBudgetMicros));
+        redisTemplate.opsForValue().setIfAbsent(RedisKeyHelper.campSpentKey(today, advertiserId, created.getId()), "0");
+        redisTemplate.opsForValue().set(RedisKeyHelper.campStatusKey(advertiserId, created.getId()), initStatus);
         statusCache.publishInvalidate(created.getId());
         return created;
     }
 
     /**
-     * Online dynamic daily budget adjustment:
-     * - Caller recalls active lease slices before adjustment
-     * - Rejects lowering below already-consumed online spend unless enforcePauseOnFloor=true
-     * - Automatically wakes PAUSED_DAILY_BUDGET campaigns when budget is raised and balance > 0
+     * Cluster-safe online dynamic daily budget adjustment:
+     * 1. Broadcasts cluster-wide Pub/Sub RECALL_LEASE:<campaignId> so ALL gateway nodes drain held lease slices
+     * 2. Validates newDailyBudgetMicros against max(Redis in-flight spend, MySQL settled spend)
+     * 3. Transitions PAUSED_DAILY_BUDGET -> ACTIVE only under row lock and never resurrects PAUSED_MANUAL
      */
     public AdCampaign adjustDailyBudget(long campaignId, long newDailyBudgetMicros, boolean rejectBelowSpent) {
         if (newDailyBudgetMicros <= 0) {
             throw new IllegalArgumentException("newDailyBudgetMicros must be positive");
         }
+        AdCampaign pre = campaignMapper.findById(campaignId);
+        if (pre == null) {
+            throw new IllegalArgumentException("Campaign not found: " + campaignId);
+        }
+
+        statusCache.publishClusterRecallCampaignLease(campaignId);
+
         LocalDate today = LocalDate.now();
-        String spentStr = redisTemplate.opsForValue().get(RedisKeyHelper.campSpentKey(today, campaignId));
+        String spentStr = redisTemplate.opsForValue().get(RedisKeyHelper.campSpentKey(today, pre.getAdvertiserId(), campaignId));
         long redisSpent = spentStr != null ? Long.parseLong(spentStr) : 0L;
         long dbSpent = billingEventMapper.sumSettledChargeByCampaignAndDate(campaignId, today);
         long effectiveSpent = Math.max(redisSpent, dbSpent);
@@ -112,11 +119,9 @@ public class CampaignBudgetService {
                         .filter(s -> "CASH".equals(s.getAccountType()) || "GRANT".equals(s.getAccountType()))
                         .mapToLong(SubAccount::getAvailableMicros)
                         .sum();
-                if (availBal > 0) {
-                    nextStatus = CampaignStatus.ACTIVE.name();
-                } else {
-                    nextStatus = CampaignStatus.PAUSED_INSUFFICIENT_BALANCE.name();
-                }
+                nextStatus = (availBal > 0)
+                        ? CampaignStatus.ACTIVE.name()
+                        : CampaignStatus.PAUSED_INSUFFICIENT_BALANCE.name();
             }
             campaignMapper.updateDailyBudgetAndStatus(campaignId, newDailyBudgetMicros, nextStatus);
             camp.setDailyBudgetMicros(newDailyBudgetMicros);
@@ -125,22 +130,47 @@ public class CampaignBudgetService {
         });
 
         Objects.requireNonNull(updated);
-        redisTemplate.opsForValue().set(RedisKeyHelper.campCapKey(campaignId), String.valueOf(newDailyBudgetMicros));
-        redisTemplate.opsForValue().set(RedisKeyHelper.campStatusKey(campaignId), updated.getStatus());
+        redisTemplate.opsForValue().set(RedisKeyHelper.campCapKey(updated.getAdvertiserId(), campaignId), String.valueOf(newDailyBudgetMicros));
+        redisTemplate.opsForValue().set(RedisKeyHelper.campStatusKey(updated.getAdvertiserId(), campaignId), updated.getStatus());
         statusCache.publishInvalidate(campaignId);
         return updated;
     }
 
     public void updateCampaignStatus(long campaignId, CampaignStatus newStatus) {
+        AdCampaign camp = campaignMapper.findById(campaignId);
+        if (camp == null) {
+            return;
+        }
+        if (newStatus == CampaignStatus.PAUSED_MANUAL) {
+            statusCache.publishClusterRecallCampaignLease(campaignId);
+        }
         txTemplate.executeWithoutResult(s -> campaignMapper.updateStatus(campaignId, newStatus.name()));
-        redisTemplate.opsForValue().set(RedisKeyHelper.campStatusKey(campaignId), newStatus.name());
+        redisTemplate.opsForValue().set(RedisKeyHelper.campStatusKey(camp.getAdvertiserId(), campaignId), newStatus.name());
         statusCache.publishInvalidate(campaignId);
     }
 
     /**
-     * Midnight Day-Cut automatic reset guarded by Redisson RLock (with Watchdog renewal):
-     * Resumes ONLY campaigns paused due to daily budget exhaustion (PAUSED_DAILY_BUDGET),
-     * never resuming PAUSED_INSUFFICIENT_BALANCE or PAUSED_MANUAL.
+     * Automatic state-machine CAS transition used by background threads (reaper / exhaustion / auto-wakeup):
+     * Never overwrites PAUSED_MANUAL or DRAFT!
+     */
+    public boolean transitionCampaignStatusCas(long campaignId, CampaignStatus expectedStatus, CampaignStatus newStatus) {
+        AdCampaign camp = campaignMapper.findById(campaignId);
+        if (camp == null) {
+            return false;
+        }
+        Integer rows = txTemplate.execute(s ->
+                campaignMapper.transitionStatusCas(campaignId, expectedStatus.name(), newStatus.name()));
+        if (rows != null && rows > 0) {
+            redisTemplate.opsForValue().set(RedisKeyHelper.campStatusKey(camp.getAdvertiserId(), campaignId), newStatus.name());
+            statusCache.publishInvalidate(campaignId);
+            return true;
+        }
+        return false;
+    }
+
+    /**
+     * Midnight Day-Cut automatic reset guarded by Redisson RLock + strict CAS state guard:
+     * Resumes ONLY campaigns still in PAUSED_DAILY_BUDGET, never touching PAUSED_MANUAL or PAUSED_INSUFFICIENT_BALANCE.
      */
     public int executeMidnightDayCut(LocalDate newBizDate) {
         RLock lock = redissonClient.getLock("ad:lock:daycut:" + newBizDate);
@@ -154,19 +184,23 @@ public class CampaignBudgetService {
             List<AdCampaign> budgetPaused = campaignMapper.findDailyBudgetPausedCampaigns();
             int resumed = 0;
             for (AdCampaign camp : budgetPaused) {
-                long availBal = subAccountMapper.findByAdvertiserId(camp.getAdvertiserId()).stream()
+                long advId = camp.getAdvertiserId();
+                long availBal = subAccountMapper.findByAdvertiserId(advId).stream()
                         .filter(s -> "CASH".equals(s.getAccountType()) || "GRANT".equals(s.getAccountType()))
                         .mapToLong(SubAccount::getAvailableMicros)
                         .sum();
-                redisTemplate.opsForValue().set(RedisKeyHelper.campSpentKey(newBizDate, camp.getId()), "0");
-                redisTemplate.opsForValue().set(RedisKeyHelper.advSpentKey(newBizDate, camp.getAdvertiserId()), "0");
-                if (availBal > 0) {
-                    campaignMapper.updateStatus(camp.getId(), CampaignStatus.ACTIVE.name());
-                    redisTemplate.opsForValue().set(RedisKeyHelper.campStatusKey(camp.getId()), CampaignStatus.ACTIVE.name());
-                    resumed++;
-                } else {
-                    campaignMapper.updateStatus(camp.getId(), CampaignStatus.PAUSED_INSUFFICIENT_BALANCE.name());
-                    redisTemplate.opsForValue().set(RedisKeyHelper.campStatusKey(camp.getId()), CampaignStatus.PAUSED_INSUFFICIENT_BALANCE.name());
+                redisTemplate.opsForValue().set(RedisKeyHelper.campSpentKey(newBizDate, advId, camp.getId()), "0");
+                redisTemplate.opsForValue().set(RedisKeyHelper.advSpentKey(newBizDate, advId), "0");
+                CampaignStatus target = (availBal > 0)
+                        ? CampaignStatus.ACTIVE
+                        : CampaignStatus.PAUSED_INSUFFICIENT_BALANCE;
+                int updated = campaignMapper.transitionStatusCas(
+                        camp.getId(), CampaignStatus.PAUSED_DAILY_BUDGET.name(), target.name());
+                if (updated > 0) {
+                    redisTemplate.opsForValue().set(RedisKeyHelper.campStatusKey(advId, camp.getId()), target.name());
+                    if (target == CampaignStatus.ACTIVE) {
+                        resumed++;
+                    }
                 }
             }
             redisTemplate.convertAndSend(RedisKeyHelper.PUBSUB_INVALIDATE_CHANNEL, "ALL");

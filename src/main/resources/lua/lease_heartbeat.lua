@@ -1,22 +1,27 @@
--- Heartbeat & consumed-offset ack with Fencing Token (leaseEpoch) validation
--- KEYS[1]: ad:lease:hold:{bizDate}:{campId}
--- KEYS[2]: ad:lease:exp:{bizDate}
+-- AdLedger v4.0: Single-Slot ({adv:<advId>}) Lease Heartbeat with Explicit Fencing vs Clean-Drain Disambiguation
+-- KEYS[1]: ad:{adv:<advId>}:lease:hold:<bizDate>:<campId>
+-- KEYS[2]: ad:{adv:<advId>}:lease:exp:<bizDate>
+-- KEYS[3]: ad:{adv:<advId>}:lease:fenced:<bizDate>:<campId>:<nodeId>
 -- ARGV[1]: nodeId
--- ARGV[2]: consumedDeltaMicros (how much of the held lease this node already billed locally)
--- ARGV[3]: expectedEpoch
--- ARGV[4]: newExpireAtMs
--- ARGV[5]: zsetMember ("{advId}:{campId}:{nodeId}")
+-- ARGV[2]: expectedEpoch
+-- ARGV[3]: newExpireAtMs
+-- ARGV[4]: zsetMember ("<advId>:<campId>:<nodeId>")
 
 local nodeId = ARGV[1]
-local consumedDelta = tonumber(ARGV[2])
-local expectedEpoch = tonumber(ARGV[3])
-local newExpireAt = tonumber(ARGV[4])
-local member = ARGV[5]
+local expectedEpoch = tonumber(ARGV[2]) or 0
+local newExpireAt = tonumber(ARGV[3])
+local member = ARGV[4]
+
+local maxFenced = tonumber(redis.call('GET', KEYS[3]) or '0')
+if expectedEpoch > 0 and expectedEpoch <= maxFenced then
+    return {-1, 0, 'FENCED_BY_REAPER'}
+end
 
 local curVal = redis.call('HGET', KEYS[1], nodeId)
 if not curVal then
-    -- Lease was already reaped after node freeze/GC pause -> FENCE THIS STALE NODE!
-    return {-1, 0, 'FENCED_MISSING'}
+    -- Not fenced: `claim_lease_settlement.lua` cleanly settled 100% of our in-flight clicks!
+    redis.call('ZREM', KEYS[2], member)
+    return {1, 0, 'DRAINED_CLEAN'}
 end
 
 local sep = string.find(curVal, ':')
@@ -27,13 +32,11 @@ if actualEpoch ~= expectedEpoch then
     return {-2, 0, 'FENCED_EPOCH_MISMATCH'}
 end
 
-local nextHeld = held - consumedDelta
-if nextHeld <= 0 then
+if held <= 0 then
     redis.call('HDEL', KEYS[1], nodeId)
     redis.call('ZREM', KEYS[2], member)
-    return {1, 0, 'ACKED_EMPTY'}
+    return {1, 0, 'DRAINED_CLEAN'}
 end
 
-redis.call('HSET', KEYS[1], nodeId, tostring(nextHeld) .. ':' .. tostring(actualEpoch))
 redis.call('ZADD', KEYS[2], newExpireAt, member)
-return {1, nextHeld, 'HEARTBEAT_OK'}
+return {1, held, 'HEARTBEAT_OK'}

@@ -8,7 +8,7 @@ import java.util.List;
 
 /**
  * Physical 4-shard MyBatis Mapper for billing_event_{0..3} and ledger_entry_{0..3}.
- * Note: shardIdx is strictly validated in Java (0..3 integer) before invocation to guarantee zero SQL injection.
+ * Enforces FORCE INDEX (idx_adv_cursor) on cursor deep pagination to prevent CBO聚簇索引回表退化.
  */
 @Mapper
 public interface ShardedLedgerMapper {
@@ -16,11 +16,11 @@ public interface ShardedLedgerMapper {
     @Insert("INSERT INTO billing_event_${shardIdx} (" +
             "event_id, advertiser_id, campaign_id, biz_date, event_type, " +
             "raw_cost_micros, advertiser_charged_micros, grant_deducted_micros, " +
-            "cash_deducted_micros, platform_comp_micros, status, cancel_reason" +
+            "cash_deducted_micros, platform_comp_micros, status, cancel_reason, grant_lot_slices" +
             ") VALUES (" +
             "#{ev.eventId}, #{ev.advertiserId}, #{ev.campaignId}, #{ev.bizDate}, #{ev.eventType}, " +
             "#{ev.rawCostMicros}, #{ev.advertiserChargedMicros}, #{ev.grantDeductedMicros}, " +
-            "#{ev.cashDeductedMicros}, #{ev.platformCompMicros}, #{ev.status}, #{ev.cancelReason})")
+            "#{ev.cashDeductedMicros}, #{ev.platformCompMicros}, #{ev.status}, #{ev.cancelReason}, #{ev.grantLotSlices})")
     int insertShardedBillingEvent(@Param("shardIdx") int shardIdx, @Param("ev") BillingEvent ev);
 
     @Insert("INSERT INTO ledger_entry_${shardIdx} (" +
@@ -41,7 +41,7 @@ public interface ShardedLedgerMapper {
                                  @Param("reason") String reason);
 
     @Select("<script>" +
-            "SELECT * FROM ledger_entry_${shardIdx} " +
+            "SELECT * FROM ledger_entry_${shardIdx} FORCE INDEX (idx_adv_cursor) " +
             "WHERE advertiser_id = #{advertiserId} " +
             "<if test='cursorId != null'> AND id &lt; #{cursorId} </if>" +
             "ORDER BY id DESC LIMIT #{limit}" +

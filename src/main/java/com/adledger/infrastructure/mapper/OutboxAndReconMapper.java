@@ -17,8 +17,20 @@ public interface OutboxAndReconMapper {
     @Options(useGeneratedKeys = true, keyProperty = "id")
     int insertOutbox(OutboxEvent event);
 
-    @Select("SELECT * FROM outbox_event WHERE status = 'PENDING' AND next_retry_at <= CURRENT_TIMESTAMP(3) ORDER BY id ASC LIMIT #{limit}")
-    List<OutboxEvent> findPendingOutbox(@Param("limit") int limit);
+    /**
+     * Multi-node cluster-safe Outbox batch claim using MySQL 8.0 FOR UPDATE SKIP LOCKED:
+     * Multiple JVM instances poll concurrently without blocking each other or sending duplicate Kafka messages!
+     * Also reclaims orphaned PROCESSING rows stuck >30s after a node crash.
+     */
+    @Select("SELECT * FROM outbox_event " +
+            "WHERE (status = 'PENDING' AND next_retry_at <= CURRENT_TIMESTAMP(3)) " +
+            "   OR (status = 'PROCESSING' AND updated_at <= DATE_SUB(CURRENT_TIMESTAMP(3), INTERVAL 30 SECOND)) " +
+            "ORDER BY id ASC LIMIT #{limit} FOR UPDATE SKIP LOCKED")
+    List<OutboxEvent> lockClaimableOutboxSkipLocked(@Param("limit") int limit);
+
+    @Update("<script>UPDATE outbox_event SET status = 'PROCESSING' WHERE id IN " +
+            "<foreach collection='ids' item='id' open='(' separator=',' close=')'>#{id}</foreach></script>")
+    int markOutboxProcessingBatch(@Param("ids") List<Long> ids);
 
     @Update("UPDATE outbox_event SET status = 'SENT' WHERE id = #{id}")
     int markOutboxSent(@Param("id") Long id);
@@ -38,6 +50,9 @@ public interface OutboxAndReconMapper {
             "VALUES (#{batchNo}, #{bizDate}, #{advertiserId}, #{campaignId}, #{diffType}, #{expectedMicros}, #{actualMicros}, #{diffMicros}, #{repairStatus}, #{detail})")
     @Options(useGeneratedKeys = true, keyProperty = "id")
     int insertReconDiff(ReconDiff diff);
+
+    @Select("SELECT COUNT(*) FROM recon_diff WHERE diff_type = #{diffType} AND detail = #{detail}")
+    int countReconDiffByTypeAndDetail(@Param("diffType") String diffType, @Param("detail") String detail);
 
     @Select("SELECT * FROM recon_diff WHERE batch_no = #{batchNo} ORDER BY id ASC")
     List<ReconDiff> findReconDiffsByBatch(@Param("batchNo") String batchNo);

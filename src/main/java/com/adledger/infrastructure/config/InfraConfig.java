@@ -203,6 +203,15 @@ public class InfraConfig {
 
     @Bean
     @SuppressWarnings("rawtypes")
+    public DefaultRedisScript<List> claimLeaseSettlementScript() {
+        DefaultRedisScript<List> script = new DefaultRedisScript<>();
+        script.setLocation(new ClassPathResource("lua/claim_lease_settlement.lua"));
+        script.setResultType(List.class);
+        return script;
+    }
+
+    @Bean
+    @SuppressWarnings("rawtypes")
     public DefaultRedisScript<List> rtbReserveScript() {
         DefaultRedisScript<List> script = new DefaultRedisScript<>();
         script.setLocation(new ClassPathResource("lua/rtb_reserve.lua"));

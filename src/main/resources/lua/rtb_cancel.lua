@@ -1,13 +1,18 @@
--- RTB Two-Phase TCC Cancel / Timeout Expire: releases frozen maxBid with Empty-Rollback & Anti-Hanging guard
--- KEYS[1]: ad:rtb:resv:{reservationId}
--- KEYS[2]: ad:bal:{advId}
--- KEYS[3]: ad:adv:spent:{bizDate}:{advId}
--- KEYS[4]: ad:camp:spent:{bizDate}:{campId}
+-- AdLedger v4.0: RTB Two-Phase TCC Cancel / Wheel or Reaper Timeout Expire ({adv:<advId>})
+-- KEYS[1]: ad:{adv:<advId>}:rtb:resv:<reservationId>
+-- KEYS[2]: ad:{adv:<advId>}:bal
+-- KEYS[3]: ad:{adv:<advId>}:adv:spent:<bizDate>
+-- KEYS[4]: ad:{adv:<advId>}:camp:spent:<bizDate>:<campId>
+-- KEYS[5]: ad:{adv:<advId>}:rtb:exp:<bizDate>
 -- ARGV[1]: targetState ('CANCELLED' or 'EXPIRED')
 -- ARGV[2]: ttlSec
+-- ARGV[3]: expMember ("<advId>:<campId>:<reservationId>")
 
 local targetState = ARGV[1]
 local ttlSec = tonumber(ARGV[2])
+local expMember = ARGV[3]
+
+redis.call('ZREM', KEYS[5], expMember)
 
 local state = redis.call('HGET', KEYS[1], 'state')
 if not state then

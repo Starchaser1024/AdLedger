@@ -1,16 +1,19 @@
--- RTB Two-Phase TCC Try (Reserve): freezes maxBidMicros with Anti-Hanging & Idempotency protection
--- KEYS[1]: ad:bal:{advId}
--- KEYS[2]: ad:adv:spent:{bizDate}:{advId}
--- KEYS[3]: ad:adv:cap:{advId}
--- KEYS[4]: ad:camp:spent:{bizDate}:{campId}
--- KEYS[5]: ad:camp:cap:{campId}
--- KEYS[6]: ad:camp:status:{campId}
--- KEYS[7]: ad:rtb:resv:{reservationId}
+-- AdLedger v4.0: RTB Two-Phase TCC Try (Reserve) with Durable Crash-Safe Expiration ZSET ({adv:<advId>})
+-- KEYS[1]: ad:{adv:<advId>}:bal
+-- KEYS[2]: ad:{adv:<advId>}:adv:spent:<bizDate>
+-- KEYS[3]: ad:{adv:<advId>}:adv:cap
+-- KEYS[4]: ad:{adv:<advId>}:camp:spent:<bizDate>:<campId>
+-- KEYS[5]: ad:{adv:<advId>}:camp:cap:<campId>
+-- KEYS[6]: ad:{adv:<advId>}:camp:status:<campId>
+-- KEYS[7]: ad:{adv:<advId>}:rtb:resv:<reservationId>
+-- KEYS[8]: ad:{adv:<advId>}:rtb:exp:<bizDate>   (ZSET: "<advId>:<campId>:<reservationId>" -> expireAtMs)
 -- ARGV[1]: maxBidMicros
 -- ARGV[2]: advId
 -- ARGV[3]: campId
 -- ARGV[4]: bizDate
 -- ARGV[5]: ttlSec
+-- ARGV[6]: expireAtEpochMs
+-- ARGV[7]: expMember ("<advId>:<campId>:<reservationId>")
 
 local existingState = redis.call('HGET', KEYS[7], 'state')
 if existingState then
@@ -61,5 +64,6 @@ redis.call('HSET', KEYS[7],
     'clearing', '0'
 )
 redis.call('EXPIRE', KEYS[7], tonumber(ARGV[5]))
+redis.call('ZADD', KEYS[8], tonumber(ARGV[6]), ARGV[7])
 
 return {1, 'RESERVED'}
