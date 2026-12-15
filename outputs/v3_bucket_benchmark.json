@@ -1,0 +1,7 @@
+{
+  "eightPhysicalBucketsTps" : 2277.389341032754,
+  "threads" : 32,
+  "transactions" : 1600,
+  "singleRowLockTps" : 515.8207880715288,
+  "bucketingSpeedup" : 4.415078635250638
+}

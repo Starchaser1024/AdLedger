@@ -32,7 +32,7 @@
 
     <select id="queryByCursor" resultType="com.adledger.domain.entity.LedgerEntry">
         SELECT *
-        FROM ledger_entry
+        FROM ledger_entry FORCE INDEX (idx_adv_cursor)
         WHERE advertiser_id = #{advertiserId}
         <if test="cursorId != null">
             AND id &lt; #{cursorId}

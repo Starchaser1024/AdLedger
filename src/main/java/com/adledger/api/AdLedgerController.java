@@ -2,7 +2,9 @@ package com.adledger.api;
 
 import com.adledger.application.account.AccountLedgerService;
 import com.adledger.application.billing.RealtimeBillingEngine;
+import com.adledger.application.bucket.HotAccountBucketService;
 import com.adledger.application.campaign.CampaignBudgetService;
+import com.adledger.application.grant.GrantLotFefoService;
 import com.adledger.application.metrics.AdLedgerMetrics;
 import com.adledger.application.recon.ReconciliationAndStatementService;
 import com.adledger.application.refund.AntiFraudRefundService;
@@ -14,6 +16,8 @@ import com.adledger.domain.entity.Advertiser;
 import com.adledger.domain.entity.DailyStatement;
 import com.adledger.domain.entity.LedgerEntry;
 import com.adledger.domain.entity.SubAccount;
+import com.adledger.domain.entity.SubAccountBucket;
+import com.adledger.infrastructure.idempotency.Idempotent;
 import com.adledger.infrastructure.mapper.SubAccountMapper;
 import com.adledger.infrastructure.redis.RedisKeyHelper;
 import jakarta.validation.Valid;
@@ -24,6 +28,7 @@ import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.web.bind.annotation.*;
 
 import java.time.LocalDate;
+import java.time.LocalDateTime;
 import java.util.List;
 import java.util.Map;
 
@@ -47,6 +52,8 @@ public class AdLedgerController {
                                @Min(1) long clearingPriceMicros, String eventType, LocalDate bizDate) {}
     public record RtbCancelReq(@NotBlank String reservationId, @Min(1) long advertiserId,
                                @Min(1) long campaignId, LocalDate bizDate) {}
+    public record IssueGrantLotReq(@NotBlank String lotNo, @Min(1) long amountMicros,
+                                   @NotNull LocalDateTime expireAt, String remark) {}
 
     private final AccountLedgerService accountService;
     private final CampaignBudgetService campaignService;
@@ -54,6 +61,8 @@ public class AdLedgerController {
     private final RtbTwoPhaseReservationService rtbService;
     private final AntiFraudRefundService refundService;
     private final ReconciliationAndStatementService reconService;
+    private final HotAccountBucketService bucketService;
+    private final GrantLotFefoService grantLotService;
     private final SubAccountMapper subAccountMapper;
     private final StringRedisTemplate redisTemplate;
     private final AdLedgerMetrics metrics;
@@ -64,6 +73,8 @@ public class AdLedgerController {
                               RtbTwoPhaseReservationService rtbService,
                               AntiFraudRefundService refundService,
                               ReconciliationAndStatementService reconService,
+                              HotAccountBucketService bucketService,
+                              GrantLotFefoService grantLotService,
                               SubAccountMapper subAccountMapper,
                               StringRedisTemplate redisTemplate,
                               AdLedgerMetrics metrics) {
@@ -73,12 +84,15 @@ public class AdLedgerController {
         this.rtbService = rtbService;
         this.refundService = refundService;
         this.reconService = reconService;
+        this.bucketService = bucketService;
+        this.grantLotService = grantLotService;
         this.subAccountMapper = subAccountMapper;
         this.redisTemplate = redisTemplate;
         this.metrics = metrics;
     }
 
     @PostMapping("/advertisers")
+    @Idempotent(prefix = "create-adv")
     public Advertiser createAdvertiser(@Valid @RequestBody CreateAdvertiserReq req) {
         return accountService.createAdvertiser(req.name(), req.dailyBudgetMicros());
     }
@@ -95,12 +109,29 @@ public class AdLedgerController {
     }
 
     @PostMapping("/advertisers/{id}/fund")
+    @Idempotent(prefix = "fund-account")
     public Map<String, Object> fundAccount(@PathVariable long id, @Valid @RequestBody FundAccountReq req) {
         boolean applied = accountService.fundAccount(id, req.accountType(), req.orderNo(), req.amountMicros(), req.remark());
         return Map.of("applied", applied, "orderNo", req.orderNo());
     }
 
+    @PostMapping("/advertisers/{id}/grant-lots")
+    @Idempotent(prefix = "issue-grant-lot")
+    public Map<String, Object> issueGrantLot(@PathVariable long id, @Valid @RequestBody IssueGrantLotReq req) {
+        boolean issued = grantLotService.issueExpiringGrantLot(id, req.lotNo(), req.amountMicros(), req.expireAt(), req.remark());
+        return Map.of("issued", issued, "lotNo", req.lotNo());
+    }
+
+    @PostMapping("/advertisers/{id}/buckets/init")
+    @Idempotent(prefix = "init-buckets")
+    public List<SubAccountBucket> initHotBuckets(@PathVariable long id,
+                                                 @RequestParam(defaultValue = "CASH") AccountType accountType,
+                                                 @RequestParam(defaultValue = "8") int bucketCount) {
+        return bucketService.initializeBuckets(id, accountType, bucketCount);
+    }
+
     @PostMapping("/advertisers/{id}/withdraw/freeze")
+    @Idempotent(prefix = "withdraw-freeze")
     public Map<String, Object> freezeWithdraw(@PathVariable long id, @Valid @RequestBody WithdrawReq req) {
         boolean ok = accountService.applyWithdrawFreeze(id, req.withdrawNo(), req.amountMicros());
         return Map.of("frozen", ok, "withdrawNo", req.withdrawNo());

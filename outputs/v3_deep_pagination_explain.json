@@ -1,0 +1,36 @@
+{
+  "datasetRowsForAdvertiser" : 300000,
+  "deepOffset" : 280000,
+  "pageSize" : 50,
+  "offsetAvgLatencyMs" : 620.92148135,
+  "cursorSeekAvgLatencyMs" : 1.5611675999999999,
+  "latencySpeedup" : 397.7289058202336,
+  "explainOffset" : [ {
+    "id" : 1,
+    "select_type" : "SIMPLE",
+    "table" : "ledger_entry",
+    "partitions" : null,
+    "type" : "ref",
+    "possible_keys" : "idx_adv_cursor",
+    "key" : "idx_adv_cursor",
+    "key_len" : "8",
+    "ref" : "const",
+    "rows" : 150747,
+    "filtered" : 100.0,
+    "Extra" : "Backward index scan"
+  } ],
+  "explainCursorSeek" : [ {
+    "id" : 1,
+    "select_type" : "SIMPLE",
+    "table" : "ledger_entry",
+    "partitions" : null,
+    "type" : "range",
+    "possible_keys" : "idx_adv_cursor",
+    "key" : "idx_adv_cursor",
+    "key_len" : "16",
+    "ref" : null,
+    "rows" : 1,
+    "filtered" : 100.0,
+    "Extra" : "Using index condition; Backward index scan"
+  } ]
+}

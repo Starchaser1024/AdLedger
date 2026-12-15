@@ -3,6 +3,7 @@ package com.adledger.domain;
 public enum BizType {
     RECHARGE,
     GRANT_ISSUE,
+    GRANT_EXPIRE,
     WITHDRAW_FREEZE,
     WITHDRAW_SETTLE,
     WITHDRAW_UNFREEZE,
