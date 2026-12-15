@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+        "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.adledger.infrastructure.mapper.LedgerEntryMapper">
+
+    <insert id="insert" useGeneratedKeys="true" keyProperty="id">
+        INSERT INTO ledger_entry (
+            entry_no, advertiser_id, sub_account_id, account_type,
+            biz_type, ref_id, direction, amount_micros,
+            before_micros, after_micros, seq_no, remark
+        ) VALUES (
+            #{entryNo}, #{advertiserId}, #{subAccountId}, #{accountType},
+            #{bizType}, #{refId}, #{direction}, #{amountMicros},
+            #{beforeMicros}, #{afterMicros}, #{seqNo}, #{remark}
+        )
+    </insert>
+
+    <insert id="batchInsert">
+        INSERT INTO ledger_entry (
+            entry_no, advertiser_id, sub_account_id, account_type,
+            biz_type, ref_id, direction, amount_micros,
+            before_micros, after_micros, seq_no, remark
+        ) VALUES
+        <foreach collection="entries" item="e" separator=",">
+            (
+                #{e.entryNo}, #{e.advertiserId}, #{e.subAccountId}, #{e.accountType},
+                #{e.bizType}, #{e.refId}, #{e.direction}, #{e.amountMicros},
+                #{e.beforeMicros}, #{e.afterMicros}, #{e.seqNo}, #{e.remark}
+            )
+        </foreach>
+    </insert>
+
+    <select id="queryByCursor" resultType="com.adledger.domain.entity.LedgerEntry">
+        SELECT *
+        FROM ledger_entry
+        WHERE advertiser_id = #{advertiserId}
+        <if test="cursorId != null">
+            AND id &lt; #{cursorId}
+        </if>
+        ORDER BY id DESC
+        LIMIT #{limit}
+    </select>
+
+</mapper>

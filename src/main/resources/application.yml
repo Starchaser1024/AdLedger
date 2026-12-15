@@ -1,0 +1,82 @@
+server:
+  port: 18080
+  tomcat:
+    threads:
+      max: 256
+      min-spare: 32
+    accept-count: 1024
+    max-connections: 10000
+
+spring:
+  application:
+    name: ad-billing-ledger
+  datasource:
+    url: jdbc:mysql://127.0.0.1:13306/ad_ledger?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai&rewriteBatchedStatements=true&allowPublicKeyRetrieval=true&useSSL=false
+    username: root
+    password: ${MYSQL_ROOT_PASSWORD}
+    driver-class-name: com.mysql.cj.jdbc.Driver
+    hikari:
+      maximum-pool-size: 64
+      minimum-idle: 16
+      connection-timeout: 5000
+      transaction-isolation: TRANSACTION_READ_COMMITTED
+  flyway:
+    enabled: true
+    locations: classpath:db/migration
+    baseline-on-migrate: true
+  data:
+    redis:
+      host: 127.0.0.1
+      port: 16379
+      timeout: 2000ms
+      lettuce:
+        pool:
+          max-active: 128
+          max-idle: 64
+          min-idle: 16
+  kafka:
+    bootstrap-servers: 127.0.0.1:19092
+    producer:
+      key-serializer: org.apache.kafka.common.serialization.StringSerializer
+      value-serializer: org.apache.kafka.common.serialization.StringSerializer
+      acks: "1"
+      retries: 3
+      batch-size: 65536
+      linger-ms: 5
+    consumer:
+      group-id: ad-ledger-billing-group
+      key-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+      value-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+      auto-offset-reset: earliest
+      enable-auto-commit: false
+      max-poll-records: 200
+
+mybatis:
+  mapper-locations: classpath:mapper/*.xml
+  configuration:
+    map-underscore-to-camel-case: true
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,prometheus,metrics
+  metrics:
+    tags:
+      application: ad-billing-ledger
+
+adledger:
+  billing:
+    # Remaining budget ratio threshold below which quota leasing downgrades to centralized Redis Lua
+    tail-budget-ratio: 0.15
+    # Per-lease slice size in micros (e.g. 5.00 CNY = 5,000,000 micros)
+    lease-slice-micros: 5000000
+    # Max single click/impression bid ratio vs slice to allow local lease
+    max-bid-to-slice-ratio: 0.50
+    # Sentinel QPS limit on real-time billing endpoint
+    rate-limit-qps: 50000
+    # Local emergency fallback cap per campaign when Redis is circuit-broken (e.g. 2.00 CNY)
+    emergency-fallback-cap-micros: 2000000
+  kafka:
+    billing-topic: ad-billing-events
+    billing-single-topic: ad-billing-single-events

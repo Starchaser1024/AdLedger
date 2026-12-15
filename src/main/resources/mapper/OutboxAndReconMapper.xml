@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+        "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.adledger.infrastructure.mapper.OutboxAndReconMapper">
+
+    <insert id="upsertDailyStatement">
+        INSERT INTO daily_statement (
+            stat_date, advertiser_id, campaign_id,
+            impression_cnt, click_cnt,
+            grant_cost_micros, cash_cost_micros,
+            refund_micros, overdelivery_comp_micros
+        ) VALUES (
+            #{statDate}, #{advertiserId}, #{campaignId},
+            #{impressionCnt}, #{clickCnt},
+            #{grantCostMicros}, #{cashCostMicros},
+            #{refundMicros}, #{overdeliveryCompMicros}
+        )
+        ON DUPLICATE KEY UPDATE
+            impression_cnt = VALUES(impression_cnt),
+            click_cnt = VALUES(click_cnt),
+            grant_cost_micros = VALUES(grant_cost_micros),
+            cash_cost_micros = VALUES(cash_cost_micros),
+            refund_micros = VALUES(refund_micros),
+            overdelivery_comp_micros = VALUES(overdelivery_comp_micros)
+    </insert>
+
+</mapper>

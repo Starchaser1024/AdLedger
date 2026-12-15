@@ -1,0 +1,14 @@
+target/
+.idea/
+*.iml
+*.log
+.DS_Store
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.jks
+__pycache__/
+*.pyc
