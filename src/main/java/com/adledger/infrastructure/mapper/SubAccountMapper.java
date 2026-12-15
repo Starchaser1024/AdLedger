@@ -20,12 +20,18 @@ public interface SubAccountMapper {
     SubAccount findByAdvertiserAndType(@Param("advertiserId") Long advertiserId, @Param("accountType") String accountType);
 
     /**
-     * Global ascending PK lock ordering across advertiser & platform sub-accounts to prevent circular deadlocks.
+     * Global ascending (advertiser_id ASC, id ASC) index-range lock ordering via FORCE INDEX (idx_adv_pk)
+     * prevents InnoDB CBO from alternating between uk_adv_type (alphabetical account_type lock order) and PRIMARY scan.
      */
-    @Select("SELECT * FROM sub_account WHERE advertiser_id IN (0, #{advertiserId}) ORDER BY id ASC FOR UPDATE")
+    @Select("SELECT * FROM sub_account FORCE INDEX (idx_adv_pk) WHERE advertiser_id IN (0, #{advertiserId}) ORDER BY advertiser_id ASC, id ASC FOR UPDATE")
     List<SubAccount> lockAdvertiserAndPlatformOrdered(@Param("advertiserId") Long advertiserId);
 
-    @Select("SELECT * FROM sub_account WHERE advertiser_id = #{advertiserId} ORDER BY id ASC FOR UPDATE")
+    @Select("<script>SELECT * FROM sub_account FORCE INDEX (idx_adv_pk) WHERE advertiser_id = 0 OR advertiser_id IN " +
+            "<foreach collection='advIds' item='id' open='(' separator=',' close=')'>#{id}</foreach> " +
+            "ORDER BY advertiser_id ASC, id ASC FOR UPDATE</script>")
+    List<SubAccount> lockMultiAdvertisersAndPlatformOrdered(@Param("advIds") List<Long> advIds);
+
+    @Select("SELECT * FROM sub_account FORCE INDEX (idx_adv_pk) WHERE advertiser_id = #{advertiserId} ORDER BY id ASC FOR UPDATE")
     List<SubAccount> lockAdvertiserOrdered(@Param("advertiserId") Long advertiserId);
 
     @Update("UPDATE sub_account SET available_micros = #{availableMicros}, frozen_micros = #{frozenMicros}, " +
@@ -34,4 +40,12 @@ public interface SubAccountMapper {
                              @Param("availableMicros") Long availableMicros,
                              @Param("frozenMicros") Long frozenMicros,
                              @Param("lastSeqNo") Long lastSeqNo);
+
+    @Update("<script>UPDATE sub_account SET " +
+            "available_micros = CASE id <foreach collection='subs' item='s'>WHEN #{s.id} THEN #{s.availableMicros} </foreach>END, " +
+            "frozen_micros = CASE id <foreach collection='subs' item='s'>WHEN #{s.id} THEN #{s.frozenMicros} </foreach>END, " +
+            "last_seq_no = CASE id <foreach collection='subs' item='s'>WHEN #{s.id} THEN #{s.lastSeqNo} </foreach>END, " +
+            "version = version + 1 " +
+            "WHERE id IN <foreach collection='subs' item='s' open='(' separator=',' close=')'>#{s.id}</foreach></script>")
+    int batchUpdateBalancesAndSeq(@Param("subs") List<SubAccount> subs);
 }

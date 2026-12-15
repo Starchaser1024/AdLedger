@@ -49,7 +49,7 @@ spring:
       value-deserializer: org.apache.kafka.common.serialization.StringDeserializer
       auto-offset-reset: earliest
       enable-auto-commit: false
-      max-poll-records: 200
+      max-poll-records: 500
 
 mybatis:
   mapper-locations: classpath:mapper/*.xml

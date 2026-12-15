@@ -114,10 +114,11 @@ public class ReconciliationAndStatementService {
 
             metrics.recordReconDiff(allDiffs.size());
 
-            // Step 2: Build/refresh T+1 daily clearing statements
+            // Step 2: Build/refresh T+1 daily clearing statements in chunked batches (250 rows/tx)
             List<DailyStatement> statements = billingEventMapper.aggregateDailyStatements(targetDate);
-            for (DailyStatement stmt : statements) {
-                outboxAndReconMapper.upsertDailyStatement(stmt);
+            for (int i = 0; i < statements.size(); i += 250) {
+                List<DailyStatement> chunk = statements.subList(i, Math.min(i + 250, statements.size()));
+                outboxAndReconMapper.batchUpsertDailyStatements(chunk);
             }
 
             return new ReconReport(batchNo, targetDate, advertisers.size(),

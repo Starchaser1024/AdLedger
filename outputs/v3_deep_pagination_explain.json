@@ -2,9 +2,9 @@
   "datasetRowsForAdvertiser" : 300000,
   "deepOffset" : 280000,
   "pageSize" : 50,
-  "offsetAvgLatencyMs" : 620.92148135,
-  "cursorSeekAvgLatencyMs" : 1.5611675999999999,
-  "latencySpeedup" : 397.7289058202336,
+  "offsetAvgLatencyMs" : 608.11655245,
+  "cursorSeekAvgLatencyMs" : 2.013168,
+  "latencySpeedup" : 302.06945095988016,
   "explainOffset" : [ {
     "id" : 1,
     "select_type" : "SIMPLE",
@@ -15,7 +15,7 @@
     "key" : "idx_adv_cursor",
     "key_len" : "8",
     "ref" : "const",
-    "rows" : 150747,
+    "rows" : 150004,
     "filtered" : 100.0,
     "Extra" : "Backward index scan"
   } ],

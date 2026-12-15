@@ -16,6 +16,10 @@ public interface AdCampaignMapper {
     @Select("SELECT * FROM ad_campaign WHERE id = #{id}")
     AdCampaign findById(@Param("id") Long id);
 
+    @Select("<script>SELECT * FROM ad_campaign WHERE id IN " +
+            "<foreach collection='ids' item='id' open='(' separator=',' close=')'>#{id}</foreach></script>")
+    List<AdCampaign> findByIds(@Param("ids") List<Long> ids);
+
     @Select("SELECT * FROM ad_campaign WHERE id = #{id} FOR UPDATE")
     AdCampaign findByIdForUpdate(@Param("id") Long id);
 

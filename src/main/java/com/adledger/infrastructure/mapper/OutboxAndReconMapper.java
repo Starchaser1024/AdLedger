@@ -29,6 +29,8 @@ public interface OutboxAndReconMapper {
 
     int upsertDailyStatement(DailyStatement statement);
 
+    int batchUpsertDailyStatements(@Param("statements") List<DailyStatement> statements);
+
     @Select("SELECT * FROM daily_statement WHERE advertiser_id = #{advertiserId} AND stat_date = #{statDate} ORDER BY campaign_id ASC")
     List<DailyStatement> findStatements(@Param("advertiserId") Long advertiserId, @Param("statDate") LocalDate statDate);
 

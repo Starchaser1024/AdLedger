@@ -65,7 +65,7 @@ public class BillingKafkaConsumers {
             ack.acknowledge();
             return;
         }
-        Map<Long, List<BillingMessagePayload>> groupedByAdv = new LinkedHashMap<>();
+        List<BillingMessagePayload> validBatch = new ArrayList<>(records.size());
         for (ConsumerRecord<String, String> rec : records) {
             restoreTraceMdc(rec);
             try {
@@ -73,7 +73,7 @@ public class BillingKafkaConsumers {
                 if (payload.eventId() == null || payload.rawCostMicros() <= 0) {
                     throw new IllegalArgumentException("Invalid billing payload fields");
                 }
-                groupedByAdv.computeIfAbsent(payload.advertiserId(), k -> new ArrayList<>()).add(payload);
+                validBatch.add(payload);
             } catch (Exception poisonEx) {
                 // Isolate malformed/poison record directly into Dead-Letter Topic without blocking healthy financial records in the batch
                 log.warn("Routing malformed billing record on partition {} offset {} to DLT: {}",
@@ -82,8 +82,8 @@ public class BillingKafkaConsumers {
             }
         }
         try {
-            for (Map.Entry<Long, List<BillingMessagePayload>> entry : groupedByAdv.entrySet()) {
-                accountLedgerService.settleAsyncMicroBatchForAdvertiser(entry.getKey(), entry.getValue());
+            if (!validBatch.isEmpty()) {
+                accountLedgerService.settleAsyncPartitionBatch(validBatch);
             }
             ack.acknowledge();
         } finally {

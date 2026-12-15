@@ -393,32 +393,42 @@ public class RealtimeBillingEngine {
     public void heartbeatActiveLeases() {
         long newExpireAt = System.currentTimeMillis() + props.getBilling().getLeaseTtlMs();
         for (LeaseBucket bucket : leaseBuckets.values()) {
-            long rem = bucket.remainingMicros.get();
-            long consumedDelta = bucket.unreportedConsumedMicros.getAndSet(0L);
-            if (rem <= 0 && consumedDelta <= 0) {
+            // Non-blocking tryLock prevents epoch inversion race when an HTTP worker is concurrently refilling
+            // the lease in Redis (which already extends TTL, syncs curLocalRem, and advances currentEpoch -> E+1).
+            if (!bucket.refillLock.tryLock()) {
                 continue;
             }
             try {
-                List<Object> res = redisTemplate.execute(
-                        leaseHeartbeatScript,
-                        List.of(
-                                RedisKeyHelper.leaseHoldKey(bucket.bizDate, bucket.campaignId),
-                                RedisKeyHelper.leaseExpKey(bucket.bizDate)
-                        ),
-                        nodeId,
-                        String.valueOf(consumedDelta),
-                        String.valueOf(bucket.currentEpoch),
-                        String.valueOf(newExpireAt),
-                        bucket.zsetMember(nodeId)
-                );
-                if (res != null && !res.isEmpty() && ((Number) res.get(0)).longValue() < 0) {
-                    long dropped = bucket.remainingMicros.getAndSet(0L);
-                    log.warn("Self-fenced stale local lease ({} micros) on campaign {} due to {}",
-                            dropped, bucket.campaignId, res.get(2));
+                long rem = bucket.remainingMicros.get();
+                long consumedDelta = bucket.unreportedConsumedMicros.getAndSet(0L);
+                if (rem <= 0 && consumedDelta <= 0) {
+                    continue;
                 }
-            } catch (Exception e) {
-                bucket.unreportedConsumedMicros.addAndGet(consumedDelta);
-                log.warn("Lease heartbeat failed for campaign {}: {}", bucket.campaignId, e.getMessage());
+                long sentEpoch = bucket.currentEpoch;
+                try {
+                    List<Object> res = redisTemplate.execute(
+                            leaseHeartbeatScript,
+                            List.of(
+                                    RedisKeyHelper.leaseHoldKey(bucket.bizDate, bucket.campaignId),
+                                    RedisKeyHelper.leaseExpKey(bucket.bizDate)
+                            ),
+                            nodeId,
+                            String.valueOf(consumedDelta),
+                            String.valueOf(sentEpoch),
+                            String.valueOf(newExpireAt),
+                            bucket.zsetMember(nodeId)
+                    );
+                    if (res != null && !res.isEmpty() && ((Number) res.get(0)).longValue() < 0 && bucket.currentEpoch == sentEpoch) {
+                        long dropped = bucket.remainingMicros.getAndSet(0L);
+                        log.warn("Self-fenced stale local lease ({} micros) on campaign {} due to {}",
+                                dropped, bucket.campaignId, res.get(2));
+                    }
+                } catch (Exception e) {
+                    bucket.unreportedConsumedMicros.addAndGet(consumedDelta);
+                    log.warn("Lease heartbeat failed for campaign {}: {}", bucket.campaignId, e.getMessage());
+                }
+            } finally {
+                bucket.refillLock.unlock();
             }
         }
     }
@@ -619,26 +629,36 @@ public class RealtimeBillingEngine {
     }
 
     private long drainBucketToRedis(LeaseBucket bucket) {
-        long unused = bucket.remainingMicros.getAndSet(0L);
-        bucket.unreportedConsumedMicros.set(0L);
+        bucket.refillLock.lock();
         try {
-            redisTemplate.execute(
-                    releaseLeaseScript,
-                    List.of(
-                            RedisKeyHelper.balKey(bucket.advertiserId),
-                            RedisKeyHelper.advSpentKey(bucket.bizDate, bucket.advertiserId),
-                            RedisKeyHelper.campSpentKey(bucket.bizDate, bucket.campaignId),
-                            RedisKeyHelper.leaseHoldKey(bucket.bizDate, bucket.campaignId),
-                            RedisKeyHelper.leaseExpKey(bucket.bizDate)
-                    ),
-                    String.valueOf(unused),
-                    nodeId,
-                    bucket.zsetMember(nodeId)
-            );
-        } catch (Exception e) {
-            log.warn("Failed to release unused lease {} for campaign {}: {}", unused, bucket.campaignId, e.getMessage());
+            long unused = bucket.remainingMicros.getAndSet(0L);
+            long consumed = bucket.unreportedConsumedMicros.getAndSet(0L);
+            if (unused <= 0 && consumed <= 0 && bucket.currentEpoch == 0L) {
+                return 0L;
+            }
+            try {
+                redisTemplate.execute(
+                        releaseLeaseScript,
+                        List.of(
+                                RedisKeyHelper.balKey(bucket.advertiserId),
+                                RedisKeyHelper.advSpentKey(bucket.bizDate, bucket.advertiserId),
+                                RedisKeyHelper.campSpentKey(bucket.bizDate, bucket.campaignId),
+                                RedisKeyHelper.leaseHoldKey(bucket.bizDate, bucket.campaignId),
+                                RedisKeyHelper.leaseExpKey(bucket.bizDate)
+                        ),
+                        String.valueOf(unused),
+                        nodeId,
+                        bucket.zsetMember(nodeId)
+                );
+            } catch (Exception e) {
+                if (unused > 0) {
+                    log.warn("Failed to release unused lease {} for campaign {}: {}", unused, bucket.campaignId, e.getMessage());
+                }
+            }
+            return unused;
+        } finally {
+            bucket.refillLock.unlock();
         }
-        return unused;
     }
 
     public void resetLocalBenchmarkState() {

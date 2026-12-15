@@ -33,6 +33,26 @@ public interface BillingEventMapper {
             "WHERE advertiser_id = #{advertiserId} AND biz_date = #{bizDate} AND status = 'SETTLED'")
     long sumSettledChargeByAdvertiserAndDate(@Param("advertiserId") Long advertiserId, @Param("bizDate") LocalDate bizDate);
 
+    record IdSpentAgg(Long id, LocalDate bizDate, Long totalCharged) {}
+
+    @Select("<script>SELECT campaign_id AS id, biz_date AS bizDate, COALESCE(SUM(advertiser_charged_micros), 0) AS totalCharged " +
+            "FROM billing_event WHERE status = 'SETTLED' AND biz_date IN " +
+            "<foreach collection='dates' item='d' open='(' separator=',' close=')'>#{d}</foreach> " +
+            "AND campaign_id IN " +
+            "<foreach collection='campIds' item='cid' open='(' separator=',' close=')'>#{cid}</foreach> " +
+            "GROUP BY campaign_id, biz_date</script>")
+    List<IdSpentAgg> sumSettledChargeByCampaignsAndDates(@Param("campIds") List<Long> campIds,
+                                                         @Param("dates") List<LocalDate> dates);
+
+    @Select("<script>SELECT advertiser_id AS id, biz_date AS bizDate, COALESCE(SUM(advertiser_charged_micros), 0) AS totalCharged " +
+            "FROM billing_event WHERE status = 'SETTLED' AND biz_date IN " +
+            "<foreach collection='dates' item='d' open='(' separator=',' close=')'>#{d}</foreach> " +
+            "AND advertiser_id IN " +
+            "<foreach collection='advIds' item='aid' open='(' separator=',' close=')'>#{aid}</foreach> " +
+            "GROUP BY advertiser_id, biz_date</script>")
+    List<IdSpentAgg> sumSettledChargeByAdvertisersAndDates(@Param("advIds") List<Long> advIds,
+                                                           @Param("dates") List<LocalDate> dates);
+
     @Select("SELECT COALESCE(SUM(platform_comp_micros), 0) FROM billing_event " +
             "WHERE campaign_id = #{campaignId} AND biz_date = #{bizDate}")
     long sumPlatformCompByCampaignAndDate(@Param("campaignId") Long campaignId, @Param("bizDate") LocalDate bizDate);

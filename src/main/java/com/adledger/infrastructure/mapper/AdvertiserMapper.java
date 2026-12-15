@@ -15,6 +15,10 @@ public interface AdvertiserMapper {
     @Select("SELECT * FROM advertiser WHERE id = #{id}")
     Advertiser findById(@Param("id") Long id);
 
+    @Select("<script>SELECT * FROM advertiser WHERE id IN " +
+            "<foreach collection='ids' item='id' open='(' separator=',' close=')'>#{id}</foreach></script>")
+    List<Advertiser> findByIds(@Param("ids") List<Long> ids);
+
     @Select("SELECT * FROM advertiser WHERE id = #{id} FOR UPDATE")
     Advertiser findByIdForUpdate(@Param("id") Long id);
 

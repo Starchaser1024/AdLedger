@@ -24,4 +24,28 @@
             overdelivery_comp_micros = VALUES(overdelivery_comp_micros)
     </insert>
 
+    <insert id="batchUpsertDailyStatements">
+        INSERT INTO daily_statement (
+            stat_date, advertiser_id, campaign_id,
+            impression_cnt, click_cnt,
+            grant_cost_micros, cash_cost_micros,
+            refund_micros, overdelivery_comp_micros
+        ) VALUES
+        <foreach collection="statements" item="st" separator=",">
+            (
+                #{st.statDate}, #{st.advertiserId}, #{st.campaignId},
+                #{st.impressionCnt}, #{st.clickCnt},
+                #{st.grantCostMicros}, #{st.cashCostMicros},
+                #{st.refundMicros}, #{st.overdeliveryCompMicros}
+            )
+        </foreach>
+        ON DUPLICATE KEY UPDATE
+            impression_cnt = VALUES(impression_cnt),
+            click_cnt = VALUES(click_cnt),
+            grant_cost_micros = VALUES(grant_cost_micros),
+            cash_cost_micros = VALUES(cash_cost_micros),
+            refund_micros = VALUES(refund_micros),
+            overdelivery_comp_micros = VALUES(overdelivery_comp_micros)
+    </insert>
+
 </mapper>
