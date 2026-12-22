@@ -92,6 +92,10 @@ def start_node(port: int, node_name: str, log_path: Path) -> subprocess.Popen:
 
 
 def main() -> None:
+    if not JAR_PATH.is_file() or not os.environ.get("MYSQL_ROOT_PASSWORD"):
+        raise SystemExit("Build the JAR and set MYSQL_ROOT_PASSWORD before resetting test data.")
+    if not hasattr(signal, "SIGSTOP"):
+        raise SystemExit("The two-node benchmark requires POSIX signals.")
     LOG_DIR.mkdir(parents=True, exist_ok=True)
     OUT_JSON.parent.mkdir(parents=True, exist_ok=True)
 

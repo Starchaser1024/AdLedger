@@ -158,6 +158,8 @@ def query_mysql_settled_counts() -> dict:
 
 
 def main() -> None:
+    if not JAR_PATH.is_file() or not os.environ.get("MYSQL_ROOT_PASSWORD"):
+        raise SystemExit("Build the JAR and set MYSQL_ROOT_PASSWORD before resetting test data.")
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     LOG_DIR.mkdir(parents=True, exist_ok=True)
 
